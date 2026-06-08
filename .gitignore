@@ -1,0 +1,32 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments
+.venv/
+venv/
+env/
+.env
+
+# ToolHCL data, local model weights, checkpoints, and experiment outputs.
+data/
+ToolHCHL/models_hf/
+models_hf/
+checkpoints/
+tool_l2p_runs*/
+tool_dsi_plus_runs*/
+tool_dsi_plus_toolhcl_runs*/
+*.pt
+*.pth
+*.safetensors
+*.bin
+
+# Logs and local scratch files
+*.log
+wandb/
+runs/
+tmp/
