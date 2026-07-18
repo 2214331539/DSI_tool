@@ -16,6 +16,7 @@ env/
 data/
 ToolHCHL/models_hf/
 models_hf/
+models/
 checkpoints/
 tool_l2p_runs*/
 tool_dsi_plus_runs*/

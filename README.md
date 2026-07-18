@@ -1,5 +1,10 @@
 # DSI++-Tool Migration Baseline
 
+> The new full-Transformer baseline is documented in
+> [`tool_dsi_t5_er/README.md`](tool_dsi_t5_er/README.md). It is named
+> **DSI++-Tool-T5-ER** and preserves the older Linear implementation below as
+> **DSI++-Tool-Linear**.
+
 This repository contains the source code needed to reproduce the current
 DSI-style tool retrieval migration baseline for ToolHCL continual tool
 retrieval. It intentionally does not include ToolHCL data, local Llama /
@@ -8,23 +13,41 @@ logs.
 
 ## What Is Implemented
 
-The latest baseline is `DSI++-Tool-SAM-Replay`:
+The current formal baseline is **DSI++-Tool-T5-ER**:
 
-- DSI-style retrieval task: `query_text -> tool_id`
-- DSI-style indexing task: `tool_text -> tool_id`
-- frozen ToolHCL-compatible query encoder for formal runs
-- linear parameterized classifier over sampled global tool ids
-- visible-tools cross entropy
-- SAM optimizer
-- real old-data replay for incremental tasks
+- complete trainable official T5-Base encoder-decoder Transformer memory;
+- unified `tool metadata -> atomic tool token` indexing and
+  `real query -> atomic tool token` retrieval;
+- 13,035 stable one-token global tool IDs with stage-visible masking;
+- task-aware indexing/retrieval and current/old sampling;
+- full-model SAM with Adafactor;
+- deterministic episodic replay of real old training queries.
 
-The implementation does not include generative memory, pseudo-query generation,
-query generator training, autoregressive TOOL_ID generation, prompt pools,
-ToolHCL box geometry, or listwise reranking.
+It is a supervised Tool Retrieval adaptation and does **not** implement DSI++
+generative memory, pseudo-query generation, or a query generator. The retained
+`tool_dsi_plus` implementation is the legacy **DSI++-Tool-Linear** baseline.
 
 ## Source Scope
 
-The reproducible DSI migration source boundary is:
+The reproducible current source boundary is:
+
+- `tool_dsi_t5_er/`
+  - `data.py`: exact ToolHCL IDs, retrieval/indexing construction, real-query ER
+  - `atomic.py`: stable one-token tool IDs and tied-row checks
+  - `sampler.py`: task-aware effective SAM batches
+  - `model.py`: complete trainable T5 encoder-decoder and visible atomic CE
+  - `sam.py`: same-super-batch full-model SAM
+  - `train.py`: sequential inheritance, convergence selection, diagnostics
+  - `eval.py`: triangular global retrieval and indexing/continual evaluation
+  - `checkpoint.py`: complete snapshots, exact inheritance and artifact verification
+  - `verify_run.py`: final formal-run completion audit
+  - `report.py`: five required experiment reports
+- `scripts/run_dsi_t5_er_full.sh`: formal `base -> task1 -> task2 -> task3` pipeline
+- `scripts/download_t5_base.py`: pinned official T5-Base downloader and hash check
+- `tool_dsi_plus/toolhcl_mapping.py` and `tool_l2p/data.py`: reused only for
+  immutable ToolHCL ID mapping and raw JSON parsing.
+
+The legacy Linear source boundary is:
 
 - `tool_dsi_plus/`
   - `data.py`: retrieval/indexing sample construction, metadata parsing, split reuse
@@ -42,8 +65,8 @@ The reproducible DSI migration source boundary is:
 - `scripts/`
   - reproducible train/eval shell commands for the current mini-split experiment
 
-Generated folders such as `data/`, `checkpoints/`, `tool_l2p_runs*/`, and
-`tool_dsi_plus*_runs/` are ignored and must be regenerated locally.
+Generated data links, model weights, checkpoints, run outputs, and metrics are
+ignored and must be supplied or regenerated locally.
 
 ## Expected Data Layout
 
@@ -68,7 +91,7 @@ data/task3/raw/task3_tools_with_id.json
 The loader also supports the fallback paths already implemented in
 `tool_l2p.data`, including `data/base/raw/*` and task cluster metadata paths.
 
-## ToolHCL Encoder Setup
+## Legacy Linear Encoder Setup
 
 Formal DSI++-Tool results should use:
 
