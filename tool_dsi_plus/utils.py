@@ -1,7 +1,7 @@
 import os
 from typing import Any, Dict, List
 
-from tool_l2p.utils import (
+from .core_utils import (
     STAGES,
     append_metrics,
     check_stage,
@@ -25,8 +25,8 @@ METRIC_KEYS = ["recall@1", "recall@3", "recall@5", "ndcg@1", "ndcg@3", "ndcg@5",
 
 def default_split_path(seed: int, mini_subset: bool) -> str:
     if mini_subset:
-        return f"tool_l2p_runs/splits/mini_seed{seed}.json"
-    return f"tool_l2p_runs_full/splits/full_seed{seed}.json"
+        return f"runs/splits/mini_seed{seed}.json"
+    return f"runs/splits/full_seed{seed}.json"
 
 
 def variant_slug(*, use_indexing_task: bool, optimizer: str, replay: bool) -> str:
@@ -113,4 +113,3 @@ def build_continual_summary(
         "forgetting_by_task": forgetting_by_task,
         "average_forgetting": mean_metrics(forgetting_items),
     }
-

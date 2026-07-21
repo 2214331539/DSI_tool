@@ -1,6 +1,9 @@
 import argparse
+import csv
+import hashlib
 import os
 import random
+import time
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -52,6 +55,103 @@ def evaluate_samples(
             ks=(1, 3, 5),
         )
         metric_batches.append(metrics)
+    return merge_metric_batches(metric_batches)
+
+
+def _sample_fingerprint(samples: List[Dict[str, Any]]) -> str:
+    digest = hashlib.sha256()
+    for item in samples:
+        fields = (
+            str(item.get("task_id", "")),
+            str(item.get("sample_type", "")),
+            "1" if item.get("is_replay", False) else "0",
+            str(item.get("target_tool_id", "")),
+            str(item.get("input_text", "")),
+        )
+        for field in fields:
+            encoded = field.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "little"))
+            digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _eval_cache_path(args: argparse.Namespace, eval_type: str, eval_task: str) -> Optional[str]:
+    if not args.embedding_cache_dir:
+        return None
+    os.makedirs(args.embedding_cache_dir, exist_ok=True)
+    return os.path.join(
+        args.embedding_cache_dir,
+        f"{eval_type}_eval_{eval_task}_seed{args.seed}_maxlen{args.encoder_max_length}.pt",
+    )
+
+
+@torch.no_grad()
+def _load_or_build_eval_embeddings(
+    *,
+    model: DSIPlusToolModel,
+    samples: List[Dict[str, Any]],
+    cache_path: Optional[str],
+    batch_size: int,
+    device: torch.device,
+    name: str,
+) -> torch.Tensor:
+    fingerprint = _sample_fingerprint(samples)
+    if cache_path and os.path.isfile(cache_path):
+        payload = torch.load(cache_path, map_location="cpu", weights_only=False, mmap=True)
+        embeddings = payload.get("embeddings") if isinstance(payload, dict) else payload
+        cached_fingerprint = payload.get("sample_fingerprint") if isinstance(payload, dict) else None
+        if (
+            torch.is_tensor(embeddings)
+            and int(embeddings.shape[0]) == len(samples)
+            and cached_fingerprint == fingerprint
+        ):
+            print(f"[eval_cache] loaded {name} {tuple(embeddings.shape)} from {cache_path}")
+            return embeddings.float()
+        print(f"[eval_cache] rejected stale cache for {name}: {cache_path}")
+
+    rows: List[torch.Tensor] = []
+    model.eval()
+    loader = DataLoader(DSIPlusDataset(samples), batch_size=batch_size, shuffle=False, collate_fn=collate_dsi_plus_batch)
+    for batch in loader:
+        rows.append(model.encoder(batch["input_text"]).detach().cpu().float())
+    embeddings = torch.cat(rows, dim=0) if rows else torch.empty((0, model.hidden_dim), dtype=torch.float32)
+    if cache_path:
+        torch.save(
+            {
+                "embeddings": embeddings,
+                "num_samples": len(samples),
+                "hidden_dim": int(embeddings.shape[1]) if embeddings.ndim == 2 else 0,
+                "sample_fingerprint": fingerprint,
+            },
+            cache_path,
+        )
+        print(f"[eval_cache] saved {name} {tuple(embeddings.shape)} to {cache_path}")
+    return embeddings
+
+
+@torch.no_grad()
+def _evaluate_embeddings(
+    *,
+    model: DSIPlusToolModel,
+    samples: List[Dict[str, Any]],
+    embeddings: torch.Tensor,
+    candidate_ids: List[int],
+    batch_size: int,
+    device: torch.device,
+) -> Dict[str, float]:
+    targets = torch.tensor([int(item["target_tool_id"]) for item in samples], dtype=torch.long)
+    metric_batches: List[Dict[str, float]] = []
+    for start in range(0, len(samples), batch_size):
+        end = min(start + batch_size, len(samples))
+        batch_embeddings = embeddings[start:end].to(
+            device=device,
+            dtype=model.classifier.weight.dtype,
+            non_blocking=True,
+        )
+        logits = model.classifier(batch_embeddings)
+        metric_batches.append(
+            ranking_metrics(logits, targets[start:end].to(device), candidate_ids, ks=(1, 3, 5))
+        )
     return merge_metric_batches(metric_batches)
 
 
@@ -207,7 +307,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--encoder_backend",
         default=None,
-        choices=["auto", "sentence_transformer", "hashing", "toolhcl", "toolhcl_st", "toolhcl_llm"],
+        choices=["toolhcl"],
         help="Optional checkpoint-load override.",
     )
     parser.add_argument(
@@ -215,6 +315,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional ToolHCL checkpoint containing query_proj_state_dict.",
     )
+    parser.add_argument("--encoder_max_length", type=int, default=512)
+    parser.add_argument("--embedding_cache_dir", default=None)
     return parser.parse_args()
 
 
@@ -231,8 +333,11 @@ def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
 
 def _metric_row(checkpoint_stage: str, eval_task: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
     return {
+        "checkpoint": f"{checkpoint_stage}.pt",
         "checkpoint_stage": checkpoint_stage,
         "eval_task": eval_task,
+        "num_samples": int(metrics.get("num_eval_samples", metrics.get("valid_samples", 0))),
+        "num_candidates": int(metrics.get("num_candidates", 0)),
         "candidates": int(metrics.get("num_candidates", 0)),
         "valid_samples": int(metrics.get("valid_samples", 0)),
         "Recall@1": float(metrics.get("recall@1", 0.0)),
@@ -242,6 +347,7 @@ def _metric_row(checkpoint_stage: str, eval_task: str, metrics: Dict[str, Any]) 
         "NDCG@3": float(metrics.get("ndcg@3", 0.0)),
         "NDCG@5": float(metrics.get("ndcg@5", 0.0)),
         "MRR": float(metrics.get("mrr", 0.0)),
+        "eval_seconds": float(metrics.get("eval_seconds", 0.0)),
     }
 
 
@@ -272,6 +378,197 @@ def _print_table(name: str, rows: List[Dict[str, Any]], columns: List[str]) -> N
         print(" | ".join(parts))
 
 
+def _eval_matrix_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "checkpoint": row.get("checkpoint", f"{row.get('checkpoint_stage', '')}.pt"),
+                "eval_task": row.get("eval_task", ""),
+                "num_samples": int(row.get("num_samples", row.get("valid_samples", 0))),
+                "num_candidates": int(row.get("num_candidates", row.get("candidates", 0))),
+                "R@1": float(row.get("Recall@1", 0.0)),
+                "R@3": float(row.get("Recall@3", 0.0)),
+                "R@5": float(row.get("Recall@5", 0.0)),
+                "NDCG@1": float(row.get("NDCG@1", 0.0)),
+                "NDCG@3": float(row.get("NDCG@3", 0.0)),
+                "NDCG@5": float(row.get("NDCG@5", 0.0)),
+                "MRR": float(row.get("MRR", 0.0)),
+                "eval_seconds": float(row.get("eval_seconds", 0.0)),
+            }
+        )
+    order = {
+        ("base.pt", "base"): 0,
+        ("task1.pt", "base"): 1,
+        ("task1.pt", "task1"): 2,
+        ("task2.pt", "base"): 3,
+        ("task2.pt", "task1"): 4,
+        ("task2.pt", "task2"): 5,
+        ("task3.pt", "base"): 6,
+        ("task3.pt", "task1"): 7,
+        ("task3.pt", "task2"): 8,
+        ("task3.pt", "task3"): 9,
+    }
+    return sorted(out, key=lambda item: order.get((str(item["checkpoint"]), str(item["eval_task"])), 999))
+
+
+def _print_eval_matrix(rows: List[Dict[str, Any]]) -> None:
+    columns = ["checkpoint", "eval_task", "R@1", "R@3", "R@5", "NDCG@1", "NDCG@3", "NDCG@5", "MRR"]
+    widths = {col: len(col) for col in columns}
+    for row in rows:
+        for col in columns:
+            value = row.get(col, "")
+            text = f"{value:.2f}" if isinstance(value, float) else str(value)
+            widths[col] = max(widths[col], len(text))
+
+    print("\neval_matrix")
+    print(" | ".join(col.ljust(widths[col]) for col in columns))
+    print("-+-".join("-" * widths[col] for col in columns))
+    for row in rows:
+        parts = []
+        for col in columns:
+            value = row.get(col, "")
+            parts.append((f"{value:.2f}" if isinstance(value, float) else str(value)).ljust(widths[col]))
+        print(" | ".join(parts))
+
+
+def _write_eval_matrix_csv(path: str, rows: List[Dict[str, Any]]) -> None:
+    ensure_parent(path)
+    fields = [
+        "checkpoint",
+        "eval_task",
+        "num_samples",
+        "num_candidates",
+        "R@1",
+        "R@3",
+        "R@5",
+        "NDCG@1",
+        "NDCG@3",
+        "NDCG@5",
+        "MRR",
+        "eval_seconds",
+    ]
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in fields})
+
+
+def _write_rows_csv(path: str, rows: List[Dict[str, Any]], fields: List[str]) -> None:
+    ensure_parent(path)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in fields})
+
+
+def _metric_csv_fields() -> List[str]:
+    return [
+        "checkpoint",
+        "checkpoint_stage",
+        "eval_task",
+        "num_samples",
+        "num_candidates",
+        "candidates",
+        "valid_samples",
+        "Recall@1",
+        "Recall@3",
+        "Recall@5",
+        "NDCG@1",
+        "NDCG@3",
+        "NDCG@5",
+        "MRR",
+        "eval_seconds",
+    ]
+
+
+def _flatten_classifier_norm(checkpoint_stage: str, norm: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if not isinstance(norm, dict):
+        return rows
+    for group, stats in norm.items():
+        if group == "by_task" and isinstance(stats, dict):
+            for task, task_stats in stats.items():
+                if isinstance(task_stats, dict):
+                    rows.append({"checkpoint_stage": checkpoint_stage, "group": f"task:{task}", **task_stats})
+        elif isinstance(stats, dict):
+            rows.append({"checkpoint_stage": checkpoint_stage, "group": str(group), **stats})
+    return rows
+
+
+def _flatten_topk(checkpoint_stage: str, topk: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not isinstance(topk, dict):
+        return []
+    return [
+        {
+            "checkpoint_stage": checkpoint_stage,
+            "task": task,
+            "count": count,
+            "percent": topk.get("task_percent", {}).get(task, 0.0),
+            "k": topk.get("k", 0),
+            "num_samples": topk.get("num_samples", 0),
+            "num_candidates": topk.get("num_candidates", 0),
+        }
+        for task, count in sorted((topk.get("task_counts") or {}).items())
+    ]
+
+
+def _build_forgetting_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    by_task: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        by_task.setdefault(str(row.get("eval_task")), []).append(row)
+
+    final_rows = {
+        str(row.get("eval_task")): row
+        for row in rows
+        if str(row.get("checkpoint_stage")) == "task3"
+    }
+    out: List[Dict[str, Any]] = []
+    for task, task_rows in sorted(by_task.items(), key=lambda item: STAGES.index(item[0]) if item[0] in STAGES else 999):
+        final = final_rows.get(task)
+        if not final:
+            continue
+        best_r1 = max(float(row.get("Recall@1", 0.0)) for row in task_rows)
+        best_r5 = max(float(row.get("Recall@5", 0.0)) for row in task_rows)
+        best_mrr = max(float(row.get("MRR", 0.0)) for row in task_rows)
+        final_r1 = float(final.get("Recall@1", 0.0))
+        final_r5 = float(final.get("Recall@5", 0.0))
+        final_mrr = float(final.get("MRR", 0.0))
+        out.append(
+            {
+                "eval_task": task,
+                "best_previous_R@1": best_r1,
+                "best_previous_R@5": best_r5,
+                "best_previous_MRR": best_mrr,
+                "final_R@1": final_r1,
+                "final_R@5": final_r5,
+                "final_MRR": final_mrr,
+                "R@1_drop": best_r1 - final_r1,
+                "R@5_drop": best_r5 - final_r5,
+                "MRR_drop": best_mrr - final_mrr,
+            }
+        )
+    if final_rows:
+        final_values = list(final_rows.values())
+        out.append(
+            {
+                "eval_task": "AVERAGE_FINAL",
+                "best_previous_R@1": "",
+                "best_previous_R@5": "",
+                "best_previous_MRR": "",
+                "final_R@1": sum(float(row.get("Recall@1", 0.0)) for row in final_values) / len(final_values),
+                "final_R@5": sum(float(row.get("Recall@5", 0.0)) for row in final_values) / len(final_values),
+                "final_MRR": sum(float(row.get("MRR", 0.0)) for row in final_values) / len(final_values),
+                "R@1_drop": "",
+                "R@5_drop": "",
+                "MRR_drop": "",
+            }
+        )
+    return out
+
+
 def _load_mapping_for_args(args: argparse.Namespace) -> Dict[str, Any]:
     split_path = args.split_path or default_split_path(args.seed, args.mini_subset)
     mapping_path = args.mapping_path or default_mapping_path(split_path, args.seed)
@@ -280,6 +577,7 @@ def _load_mapping_for_args(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
+    eval_all_start = time.perf_counter()
     device = resolve_device(args.device)
     mapping = _load_mapping_for_args(args)
     checkpoint_dir = args.checkpoint_dir
@@ -288,6 +586,8 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
     all_seen_global_eval_by_checkpoint: List[Dict[str, Any]] = []
     current_task_local_eval: List[Dict[str, Any]] = []
     indexing_accuracy_by_checkpoint: List[Dict[str, Any]] = []
+    classifier_norm_by_checkpoint: List[Dict[str, Any]] = []
+    topk_task_distribution_rows: List[Dict[str, Any]] = []
 
     for checkpoint_stage in STAGES:
         ckpt_path = os.path.join(checkpoint_dir, f"{checkpoint_stage}.pt")
@@ -296,43 +596,116 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
             continue
 
         set_seed(args.seed)
-        model, ckpt_config, _ = load_checkpoint_model(
+        model, ckpt_config, ckpt_payload = load_checkpoint_model(
             ckpt_path,
             device=device,
             encoder_backend_override=args.encoder_backend if args.encoder_backend_override else None,
             toolhcl_query_proj_ckpt_override=args.toolhcl_query_proj_ckpt,
+            encoder_max_length_override=args.encoder_max_length,
         )
         checkpoint_stage = check_stage(str(ckpt_config.get("stage", checkpoint_stage)))
         print(f"[eval_all] loaded {ckpt_path} stage={checkpoint_stage}")
+        classifier_norm_by_checkpoint.extend(
+            _flatten_classifier_norm(checkpoint_stage, ckpt_payload.get("classifier_norm", {}))
+        )
+        topk_task_distribution_rows.extend(
+            _flatten_topk(checkpoint_stage, ckpt_payload.get("topk_task_distribution", {}))
+        )
 
         for eval_task in STAGES[: stage_index(checkpoint_stage) + 1]:
-            metrics = run_retrieval_evaluation(
-                model=model,
-                checkpoint_stage=checkpoint_stage,
-                eval_task=eval_task,
-                mode="global",
-                mapping=mapping,
-                data_root=args.data_root,
-                max_eval_samples_per_tool=args.max_eval_samples_per_tool,
-                seed=args.seed,
-                batch_size=args.batch_size,
-                device=device,
-            )
+            start = time.perf_counter()
+            if args.embedding_cache_dir:
+                retrieval_samples = build_eval_retrieval_samples(
+                    eval_task=eval_task,
+                    mapping=mapping,
+                    data_root=args.data_root,
+                    max_eval_samples_per_tool=args.max_eval_samples_per_tool,
+                    seed=args.seed,
+                )
+                retrieval_embeddings = _load_or_build_eval_embeddings(
+                    model=model,
+                    samples=retrieval_samples,
+                    cache_path=_eval_cache_path(args, "retrieval", eval_task),
+                    batch_size=args.batch_size,
+                    device=device,
+                    name=f"retrieval/{eval_task}",
+                )
+                retrieval_candidates = candidate_ids_for_mode(
+                    mode="global",
+                    checkpoint_stage=checkpoint_stage,
+                    eval_task=eval_task,
+                    mapping=mapping,
+                )
+                metrics = _evaluate_embeddings(
+                    model=model,
+                    samples=retrieval_samples,
+                    embeddings=retrieval_embeddings,
+                    candidate_ids=retrieval_candidates,
+                    batch_size=args.batch_size,
+                    device=device,
+                )
+                metrics["num_eval_samples"] = len(retrieval_samples)
+                metrics["num_candidates"] = len(retrieval_candidates)
+                metrics["eval_type"] = "retrieval"
+            else:
+                metrics = run_retrieval_evaluation(
+                    model=model,
+                    checkpoint_stage=checkpoint_stage,
+                    eval_task=eval_task,
+                    mode="global",
+                    mapping=mapping,
+                    data_root=args.data_root,
+                    max_eval_samples_per_tool=args.max_eval_samples_per_tool,
+                    seed=args.seed,
+                    batch_size=args.batch_size,
+                    device=device,
+                )
+            metrics["eval_seconds"] = time.perf_counter() - start
             row = _metric_row(checkpoint_stage, eval_task, metrics)
             all_seen_global_eval_by_checkpoint.append(row)
             if eval_task == checkpoint_stage:
                 current_task_global_eval.append(row)
 
-            indexing = run_indexing_evaluation(
-                model=model,
-                checkpoint_stage=checkpoint_stage,
-                eval_task=eval_task,
-                mode="global",
-                mapping=mapping,
-                data_root=args.data_root,
-                batch_size=args.batch_size,
-                device=device,
-            )
+            start = time.perf_counter()
+            if args.embedding_cache_dir:
+                indexing_samples = build_indexing_samples(stage=eval_task, mapping=mapping, data_root=args.data_root)
+                indexing_embeddings = _load_or_build_eval_embeddings(
+                    model=model,
+                    samples=indexing_samples,
+                    cache_path=_eval_cache_path(args, "indexing", eval_task),
+                    batch_size=args.batch_size,
+                    device=device,
+                    name=f"indexing/{eval_task}",
+                )
+                indexing_candidates = candidate_ids_for_mode(
+                    mode="global",
+                    checkpoint_stage=checkpoint_stage,
+                    eval_task=eval_task,
+                    mapping=mapping,
+                )
+                indexing = _evaluate_embeddings(
+                    model=model,
+                    samples=indexing_samples,
+                    embeddings=indexing_embeddings,
+                    candidate_ids=indexing_candidates,
+                    batch_size=args.batch_size,
+                    device=device,
+                )
+                indexing["indexing_accuracy"] = float(indexing.get("recall@1", 0.0))
+                indexing["num_eval_samples"] = len(indexing_samples)
+                indexing["num_candidates"] = len(indexing_candidates)
+            else:
+                indexing = run_indexing_evaluation(
+                    model=model,
+                    checkpoint_stage=checkpoint_stage,
+                    eval_task=eval_task,
+                    mode="global",
+                    mapping=mapping,
+                    data_root=args.data_root,
+                    batch_size=args.batch_size,
+                    device=device,
+                )
+            indexing["eval_seconds"] = time.perf_counter() - start
             indexing_accuracy_by_checkpoint.append(
                 {
                     "checkpoint_stage": checkpoint_stage,
@@ -340,21 +713,58 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
                     "indexing_accuracy": float(indexing.get("indexing_accuracy", 0.0)),
                     "valid_samples": int(indexing.get("valid_samples", 0)),
                     "candidates": int(indexing.get("num_candidates", 0)),
+                    "eval_seconds": float(indexing.get("eval_seconds", 0.0)),
                 }
             )
 
-        local_metrics = run_retrieval_evaluation(
-            model=model,
-            checkpoint_stage=checkpoint_stage,
-            eval_task=checkpoint_stage,
-            mode="local",
-            mapping=mapping,
-            data_root=args.data_root,
-            max_eval_samples_per_tool=args.max_eval_samples_per_tool,
-            seed=args.seed,
-            batch_size=args.batch_size,
-            device=device,
-        )
+        start = time.perf_counter()
+        if args.embedding_cache_dir:
+            local_samples = build_eval_retrieval_samples(
+                eval_task=checkpoint_stage,
+                mapping=mapping,
+                data_root=args.data_root,
+                max_eval_samples_per_tool=args.max_eval_samples_per_tool,
+                seed=args.seed,
+            )
+            local_embeddings = _load_or_build_eval_embeddings(
+                model=model,
+                samples=local_samples,
+                cache_path=_eval_cache_path(args, "retrieval", checkpoint_stage),
+                batch_size=args.batch_size,
+                device=device,
+                name=f"retrieval/{checkpoint_stage}",
+            )
+            local_candidates = candidate_ids_for_mode(
+                mode="local",
+                checkpoint_stage=checkpoint_stage,
+                eval_task=checkpoint_stage,
+                mapping=mapping,
+            )
+            local_metrics = _evaluate_embeddings(
+                model=model,
+                samples=local_samples,
+                embeddings=local_embeddings,
+                candidate_ids=local_candidates,
+                batch_size=args.batch_size,
+                device=device,
+            )
+            local_metrics["num_eval_samples"] = len(local_samples)
+            local_metrics["num_candidates"] = len(local_candidates)
+            local_metrics["eval_type"] = "retrieval"
+        else:
+            local_metrics = run_retrieval_evaluation(
+                model=model,
+                checkpoint_stage=checkpoint_stage,
+                eval_task=checkpoint_stage,
+                mode="local",
+                mapping=mapping,
+                data_root=args.data_root,
+                max_eval_samples_per_tool=args.max_eval_samples_per_tool,
+                seed=args.seed,
+                batch_size=args.batch_size,
+                device=device,
+            )
+        local_metrics["eval_seconds"] = time.perf_counter() - start
         current_task_local_eval.append(_metric_row(checkpoint_stage, checkpoint_stage, local_metrics))
 
         del model
@@ -366,13 +776,20 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
         for row in all_seen_global_eval_by_checkpoint
         if row.get("checkpoint_stage") == "task3"
     ]
+    forgetting_metrics = _build_forgetting_rows(all_seen_global_eval_by_checkpoint)
 
+    eval_matrix = _eval_matrix_rows(all_seen_global_eval_by_checkpoint)
     output = {
         "current_task_global_eval": current_task_global_eval,
         "all_seen_global_eval_by_checkpoint": all_seen_global_eval_by_checkpoint,
         "final_task3_global_eval": final_task3_global_eval,
         "current_task_local_eval": current_task_local_eval,
         "indexing_accuracy_by_checkpoint": indexing_accuracy_by_checkpoint,
+        "classifier_norm_by_checkpoint": classifier_norm_by_checkpoint,
+        "topk_task_distribution": topk_task_distribution_rows,
+        "forgetting_metrics": forgetting_metrics,
+        "eval_matrix": eval_matrix,
+        "eval_all_seconds": time.perf_counter() - eval_all_start,
     }
 
     metric_columns = [
@@ -400,11 +817,90 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
         indexing_accuracy_by_checkpoint,
         ["checkpoint_stage", "eval_task", "candidates", "indexing_accuracy"],
     )
+    _print_table(
+        "forgetting_metrics",
+        forgetting_metrics,
+        ["eval_task", "best_previous_R@1", "best_previous_R@5", "best_previous_MRR", "final_R@1", "final_R@5", "final_MRR", "R@1_drop", "R@5_drop", "MRR_drop"],
+    )
+    _print_table(
+        "topk_task_distribution",
+        topk_task_distribution_rows,
+        ["checkpoint_stage", "task", "count", "percent", "k", "num_samples", "num_candidates"],
+    )
+    _print_eval_matrix(eval_matrix)
 
     if args.output_path:
         ensure_parent(args.output_path)
         save_json(output, args.output_path)
         print(f"[eval_all] saved {args.output_path}")
+        output_dir = os.path.dirname(args.output_path) or "."
+        csv_path = os.path.join(output_dir, "eval_matrix.csv")
+        matrix_json_path = os.path.join(output_dir, "eval_matrix.json")
+        _write_eval_matrix_csv(csv_path, eval_matrix)
+        _write_rows_csv(
+            os.path.join(output_dir, "current_task_global_eval.csv"),
+            current_task_global_eval,
+            _metric_csv_fields(),
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "all_seen_global_eval_by_checkpoint.csv"),
+            all_seen_global_eval_by_checkpoint,
+            _metric_csv_fields(),
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "final_task3_global_eval.csv"),
+            final_task3_global_eval,
+            [field for field in _metric_csv_fields() if field != "checkpoint_stage"],
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "local_eval.csv"),
+            current_task_local_eval,
+            _metric_csv_fields(),
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "indexing_accuracy.csv"),
+            indexing_accuracy_by_checkpoint,
+            ["checkpoint_stage", "eval_task", "candidates", "valid_samples", "indexing_accuracy", "eval_seconds"],
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "classifier_norm.csv"),
+            classifier_norm_by_checkpoint,
+            [
+                "checkpoint_stage",
+                "group",
+                "num_tools",
+                "weight_norm_mean",
+                "weight_norm_max",
+                "bias_mean",
+                "bias_max",
+                "bias_abs_max",
+            ],
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "topk_task_distribution.csv"),
+            topk_task_distribution_rows,
+            ["checkpoint_stage", "task", "count", "percent", "k", "num_samples", "num_candidates"],
+        )
+        _write_rows_csv(
+            os.path.join(output_dir, "forgetting_metrics.csv"),
+            forgetting_metrics,
+            [
+                "eval_task",
+                "best_previous_R@1",
+                "best_previous_R@5",
+                "best_previous_MRR",
+                "final_R@1",
+                "final_R@5",
+                "final_MRR",
+                "R@1_drop",
+                "R@5_drop",
+                "MRR_drop",
+            ],
+        )
+        if os.path.abspath(matrix_json_path) != os.path.abspath(args.output_path):
+            save_json(output, matrix_json_path)
+        print(f"[eval_all] saved {csv_path}")
+        print(f"[eval_all] saved {matrix_json_path}")
     return output
 
 
@@ -427,6 +923,7 @@ def main() -> None:
         device=device,
         encoder_backend_override=args.encoder_backend if args.encoder_backend_override else None,
         toolhcl_query_proj_ckpt_override=args.toolhcl_query_proj_ckpt,
+        encoder_max_length_override=args.encoder_max_length,
     )
     checkpoint_stage = check_stage(args.checkpoint_stage or str(ckpt_config.get("stage", "base")))
     split_path = args.split_path or str(ckpt_config.get("split_path") or default_split_path(args.seed, args.mini_subset))

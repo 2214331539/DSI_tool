@@ -1,283 +1,70 @@
-# DSI++-Tool Baseline
+# DSI++-Tool V7 implementation
 
-This package adds an independent DSI++-style tool retrieval baseline without
-modifying ToolHCL, `tool_l2p`, or `tool_dsi_sam`.
+## Training mechanism
 
-Implemented first-version scope:
+For every input text, `ToolHCLQueryEncoder` tokenizes to at most 512 tokens,
+loads the frozen Llama input embeddings, applies LayerNorm and attention-mask
+mean pooling, and applies the frozen ToolHCL `query_proj`. The resulting
+384-dimensional vector is passed to `nn.Linear(384, 13035)`.
 
-- retrieval task: `query_text -> tool_id`
-- indexing task: `tool_text -> tool_id`
-- frozen ToolHCL-compatible query encoder for formal runs
-- linear parameterized classifier over sampled global tool ids
-- visible-tools cross entropy
-- SAM or AdamW optimizer
-- replay from real old retrieval/indexing samples
+Two real-data objectives share that classifier:
 
-Not implemented:
+1. retrieval: user query -> atomic global tool ID;
+2. indexing: current-stage tool name/description/schema -> atomic global tool
+   ID.
 
-- generative memory
-- pseudo-query generation
-- query generator
-- autoregressive TOOL_ID generation
-- encoder fine-tuning
-- prompt pool, replay distillation, reranker, or box geometry
+Cross entropy is always masked to all tools visible at the current checkpoint.
+At incremental stages the replay pool contains one real retrieval sample and
+one indexing sample per old tool. A replay count corresponding to 25% of the
+mixed epoch is divided equally between old tasks, split 1:1 between retrieval
+and indexing, sampled with replacement, and redrawn deterministically each
+epoch. Replay CE receives weight 3.0. SAM performs two classifier forward and
+backward passes with `rho=0.05`; the encoder and projection stay frozen.
 
-## Data
+The classifier always has 13,035 rows. Incremental checkpoints load the full
+previous classifier, reinitialize only newly visible rows, train with global
+visible-tool CE, and save the final epoch. There is no prompt pool, generated
+memory, pseudo query, autoregressive ID generation, classifier anchoring, or
+test-set checkpoint selection in V7.
 
-Retrieval samples are loaded through the same robust path logic as `tool_l2p`:
+## Exact hyperparameters
 
-- base: `data/base/raw/*` if present, otherwise `data/train/raw/*`
-- task1/task2/task3: `data/task*/raw/*`
+| Parameter | Value |
+|---|---:|
+| stages | base, task1, task2, task3 |
+| epochs | 30 per stage |
+| batch size | 64 |
+| optimizer | SAM(AdamW) |
+| learning rate | 5e-4 |
+| rho | 0.05 |
+| weight decay | 0.01 |
+| replay ratio | 0.25 |
+| replay samples per old tool | 1 retrieval + 1 indexing |
+| replay task allocation | uniform over old tasks |
+| alpha retrieval/indexing | 1.0 / 1.0 |
+| alpha replay | 3.0 |
+| seed | 42 |
 
-Indexing samples use tool metadata from:
+## Entry points
 
-- `data/train/raw/train_tools_with_id.json`
-- `data/task1/raw/task1_tools_with_id.json`
-- `data/task2/raw/task2_tools_with_id.json`
-- `data/task3/raw/task3_tools_with_id.json`
+- `python -m tool_dsi_plus.toolhcl_mapping`: build ToolHCL-preserving global IDs.
+- `python -m tool_dsi_plus.train`: train one stage.
+- `python -m tool_dsi_plus.eval`: evaluate one checkpoint or all checkpoints.
+- `bash scripts/run_dsi_plus_v7.sh`: complete formal pipeline.
 
-Each sampled tool gets at least one indexing text:
-
-```text
-Tool Name: ...
-API Name: ...
-Description: ...
-API Description: ...
-Schema: ...
-Category: ...
-```
-
-Missing metadata falls back to the sampled `id_to_tool` identifier.
-
-## Split And Mapping
-
-Mini mode reuses the L2P split and mapping:
-
-```text
-tool_l2p_runs/splits/mini_seed42.json
-tool_l2p_runs/splits/tool_mapping_seed42.json
-```
-
-If the split exists, it is loaded and never resampled. If it is missing, the
-same L2P split creation logic is used.
-
-Classifier output size is always `num_total_tools` in the sampled mapping.
-Training and global eval use visible tools:
-
-```text
-base:  base
-task1: base + task1
-task2: base + task1 + task2
-task3: base + task1 + task2 + task3
-```
-
-## Encoder Backends
-
-Formal DSI++-Tool comparisons must use:
-
-```text
---encoder_backend toolhcl
-```
-
-This backend mirrors the ToolHCL query representation path:
-
-```text
-Llama token embeddings -> LayerNorm -> attention-mask mean pooling -> query_proj -> 384-d query vector
-```
-
-The encoder and `query_proj` are frozen. If a ToolHCL checkpoint containing
-`query_proj_state_dict` is available, pass it with:
-
-```text
---toolhcl_query_proj_ckpt /path/to/toolhcl_checkpoint.pt
-```
-
-If no `query_proj_state_dict` checkpoint is supplied, the code still uses the
-same ToolHCL query-projection architecture but initializes it locally and logs
-that fact. `--encoder_backend hashing` is kept only for fast debug smoke tests
-and should not be reported as a formal result.
-
-## Main Baseline
-
-DSI++-Tool-SAM-Replay:
-
-```bash
-python -m tool_dsi_plus.train \
-  --stage base \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl \
-  --use_indexing_task \
-  --optimizer sam \
-  --replay \
-  --epochs 5 \
-  --seed 42
-
-python -m tool_dsi_plus.train \
-  --stage task1 \
-  --ckpt checkpoints/tool_dsi_plus/base.pt \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl \
-  --use_indexing_task \
-  --optimizer sam \
-  --replay \
-  --replay_ratio 0.25 \
-  --epochs 5 \
-  --seed 42
-
-python -m tool_dsi_plus.train \
-  --stage task2 \
-  --ckpt checkpoints/tool_dsi_plus/task1.pt \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl \
-  --use_indexing_task \
-  --optimizer sam \
-  --replay \
-  --replay_ratio 0.25 \
-  --epochs 5 \
-  --seed 42
-
-python -m tool_dsi_plus.train \
-  --stage task3 \
-  --ckpt checkpoints/tool_dsi_plus/task2.pt \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl \
-  --use_indexing_task \
-  --optimizer sam \
-  --replay \
-  --replay_ratio 0.25 \
-  --epochs 5 \
-  --seed 42
-```
-
-Default outputs for the main baseline:
-
-- checkpoints: `checkpoints/tool_dsi_plus/{stage}.pt`
-- metrics: `tool_dsi_plus_runs/metrics.json`
-
-## Evaluation
-
-Main retrieval global eval:
-
-```bash
-python -m tool_dsi_plus.eval \
-  --ckpt checkpoints/tool_dsi_plus/task3.pt \
-  --checkpoint_stage task3 \
-  --eval_task base \
-  --mode global \
-  --eval_type retrieval \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl
-```
-
-Diagnostic local retrieval eval:
-
-```bash
-python -m tool_dsi_plus.eval \
-  --ckpt checkpoints/tool_dsi_plus/task3.pt \
-  --checkpoint_stage task3 \
-  --eval_task task1 \
-  --mode local \
-  --eval_type retrieval \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl
-```
-
-Diagnostic indexing eval:
-
-```bash
-python -m tool_dsi_plus.eval \
-  --ckpt checkpoints/tool_dsi_plus/task3.pt \
-  --checkpoint_stage task3 \
-  --eval_task task1 \
-  --mode global \
-  --eval_type indexing \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
-  --encoder_backend toolhcl
-```
-
-Batch evaluation over `base.pt`, `task1.pt`, `task2.pt`, and `task3.pt`:
+The complete command sequence is encoded in the runner and printed into the run
+log. For a single full triangular evaluation:
 
 ```bash
 python -m tool_dsi_plus.eval \
   --eval_all_checkpoints \
-  --checkpoint_dir checkpoints/tool_dsi_plus \
-  --mini_subset \
-  --split_path tool_l2p_runs/splits/mini_seed42.json \
+  --checkpoint_dir /path/to/run/checkpoints \
+  --full_data \
+  --split_path /path/to/run/config/toolhcl_full_seed42.json \
+  --mapping_path /path/to/run/config/tool_mapping_seed42.json \
+  --data_root ../data \
   --encoder_backend toolhcl \
-  --output_path tool_dsi_plus_runs/eval_all.json
+  --toolhcl_query_proj_ckpt ../ToolHCHL/checkpoints/base/ih_prompt_dsi_cls_epoch_0_20260601_012357.pt \
+  --embedding_cache_dir /data/ptf/dsi/cache/toolhcl_embeddings_seed42_maxlen512 \
+  --output_path /path/to/run/metrics/eval_matrix.json
 ```
-
-Batch eval prints and saves:
-
-- `current_task_global_eval`
-- `all_seen_global_eval_by_checkpoint`
-- `final_task3_global_eval`
-- `current_task_local_eval`
-- `indexing_accuracy_by_checkpoint`
-
-Metrics are Recall@1/3/5, NDCG@1/3/5, and MRR. Indexing accuracy is reported
-as Recall@1 for `tool_text -> tool_id`.
-
-## Ablations
-
-DSI-Tool-Seq:
-
-```bash
-python -m tool_dsi_plus.train \
-  --stage base \
-  --mini_subset \
-  --optimizer adamw \
-  --no_replay
-```
-
-DSI-Tool-SAM:
-
-```bash
-python -m tool_dsi_plus.train \
-  --stage base \
-  --mini_subset \
-  --optimizer sam \
-  --no_replay
-```
-
-DSI++-Tool-SAM without replay:
-
-```bash
-python -m tool_dsi_plus.train \
-  --stage base \
-  --mini_subset \
-  --use_indexing_task \
-  --optimizer sam \
-  --no_replay
-```
-
-DSI++-Tool-SAM-Replay:
-
-```bash
-python -m tool_dsi_plus.train \
-  --stage base \
-  --mini_subset \
-  --use_indexing_task \
-  --optimizer sam \
-  --replay
-```
-
-Replay controls:
-
-```text
---replay_ratio 0.25
---max_replay_samples_per_task 500
---replay_indexing_ratio 0.5
---replay_retrieval_ratio 0.5
-```
-
-Training logs include current/replay mix counts, old/new classifier norms,
-indexing accuracy diagnostics, top-5 task distribution, retrieval global/local
-eval, and forgetting summaries.

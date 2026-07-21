@@ -9,8 +9,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-from tool_l2p.data import canonical_tool_name, load_raw_samples
-from tool_l2p.utils import save_json
+from .data_common import canonical_tool_name, load_raw_samples
+from .core_utils import save_json
 
 from .utils import STAGES
 

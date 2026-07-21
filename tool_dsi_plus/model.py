@@ -26,6 +26,7 @@ class DSIPlusToolModel(nn.Module):
 
     def forward(self, input_text: List[str]) -> Dict[str, torch.Tensor]:
         device = self.classifier.weight.device
+        self.encoder.eval()
         with torch.no_grad():
             embedding = self.encoder(input_text, device=device)
         embedding = embedding.to(device=device, dtype=self.classifier.weight.dtype)
@@ -35,6 +36,11 @@ class DSIPlusToolModel(nn.Module):
             "embedding": embedding,
             "query_embedding": embedding,
         }
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.encoder.eval()
+        return self
 
 
 def build_model(
@@ -46,6 +52,7 @@ def build_model(
     device: torch.device,
     llm_pooling: str = "embedding_only",
     toolhcl_query_proj_ckpt: Optional[str] = None,
+    encoder_max_length: int = 512,
 ) -> DSIPlusToolModel:
     encoder = build_text_encoder(
         encoder_backend,
@@ -54,6 +61,7 @@ def build_model(
         device,
         llm_pooling=llm_pooling,
         toolhcl_query_proj_ckpt=toolhcl_query_proj_ckpt,
+        encoder_max_length=encoder_max_length,
     )
     actual_dim = int(getattr(encoder, "hidden_dim", hidden_dim))
     model = DSIPlusToolModel(encoder=encoder, hidden_dim=actual_dim, num_tools=num_tools)
@@ -75,19 +83,14 @@ def visible_cross_entropy_parts(
     local_lookup = torch.full((int(num_tools),), -1, dtype=torch.long, device=device)
     local_lookup[visible_tensor] = torch.arange(visible_tensor.numel(), dtype=torch.long, device=device)
     target_local = local_lookup[target_tool_ids]
-    if torch.any(target_local < 0):
-        missing = target_tool_ids[target_local < 0].detach().cpu().tolist()
-        raise ValueError(f"Targets not present in visible_ids: {missing[:10]}")
-
     visible_logits = logits.index_select(1, visible_tensor)
     losses = F.cross_entropy(visible_logits, target_local, reduction="none")
     return losses, visible_logits, target_local
 
 
-def _mean_masked(losses: torch.Tensor, mask: torch.Tensor) -> float:
-    if mask.numel() == 0 or not bool(mask.any()):
-        return 0.0
-    return float(losses[mask].mean().detach().cpu())
+def _mean_masked(losses: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    mask_float = mask.to(dtype=losses.dtype)
+    return (losses * mask_float).sum() / mask_float.sum().clamp(min=1.0)
 
 
 def dsi_plus_loss(
@@ -101,7 +104,7 @@ def dsi_plus_loss(
     alpha_retrieval: float = 1.0,
     alpha_indexing: float = 1.0,
     alpha_replay: float = 1.0,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor | float]]:
     losses, _, _ = visible_cross_entropy_parts(outputs["logits"], target_tool_ids, visible_ids, num_tools)
     device = losses.device
     weights = torch.ones_like(losses)
@@ -114,9 +117,11 @@ def dsi_plus_loss(
         weights = torch.tensor(type_weights, dtype=losses.dtype, device=device)
 
     replay_mask = is_replay.to(device).bool() if is_replay is not None else torch.zeros_like(losses, dtype=torch.bool)
-    if replay_mask.any():
-        weights = weights.clone()
-        weights[replay_mask] = weights[replay_mask] * float(alpha_replay)
+    weights = weights * torch.where(
+        replay_mask,
+        torch.as_tensor(float(alpha_replay), dtype=weights.dtype, device=device),
+        torch.ones((), dtype=weights.dtype, device=device),
+    )
 
     loss = torch.sum(weights * losses) / torch.clamp(weights.sum(), min=1e-12)
 
@@ -129,12 +134,12 @@ def dsi_plus_loss(
     current_mask = ~replay_mask
 
     return loss, {
-        "loss": float(loss.detach().cpu()),
-        "loss_ce": float(losses.mean().detach().cpu()),
-        "loss_retrieval": _mean_masked(losses, retrieval_mask),
-        "loss_indexing": _mean_masked(losses, indexing_mask),
-        "loss_replay": _mean_masked(losses, replay_mask),
-        "loss_current": _mean_masked(losses, current_mask),
+        "loss": loss.detach(),
+        "loss_ce": losses.mean().detach(),
+        "loss_retrieval": _mean_masked(losses, retrieval_mask).detach(),
+        "loss_indexing": _mean_masked(losses, indexing_mask).detach(),
+        "loss_replay": _mean_masked(losses, replay_mask).detach(),
+        "loss_current": _mean_masked(losses, current_mask).detach(),
         "candidate_count_mean": float(len([int(x) for x in visible_ids])),
     }
 
@@ -152,6 +157,7 @@ def checkpoint_config(
     use_indexing_task: bool,
     replay: bool,
     toolhcl_query_proj_ckpt: Optional[str] = None,
+    encoder_max_length: int = 512,
 ) -> Dict[str, object]:
     actual_backend = getattr(model.encoder, "backend", encoder_backend)
     actual_model = getattr(model.encoder, "model_name", encoder_model)
@@ -170,6 +176,7 @@ def checkpoint_config(
         "replay": bool(replay),
         "toolhcl_query_proj_ckpt": toolhcl_query_proj_ckpt,
         "encoder_hidden_dim": model.hidden_dim,
+        "encoder_max_length": int(encoder_max_length),
     }
 
 
@@ -211,6 +218,7 @@ def load_checkpoint_model(
     device: torch.device,
     encoder_backend_override: Optional[str] = None,
     toolhcl_query_proj_ckpt_override: Optional[str] = None,
+    encoder_max_length_override: Optional[int] = None,
 ) -> Tuple[DSIPlusToolModel, Dict[str, object], Dict[str, object]]:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     config = dict(ckpt.get("config", {}))
@@ -219,6 +227,7 @@ def load_checkpoint_model(
 
     backend = encoder_backend_override or str(config.get("encoder_backend", "auto"))
     toolhcl_query_proj_ckpt = toolhcl_query_proj_ckpt_override or config.get("toolhcl_query_proj_ckpt")
+    encoder_max_length = int(encoder_max_length_override or config.get("encoder_max_length", 512))
     model = build_model(
         encoder_backend=backend,
         encoder_model=str(config.get("encoder_model", "all-MiniLM-L6-v2")),
@@ -227,6 +236,7 @@ def load_checkpoint_model(
         device=device,
         llm_pooling=str(config.get("llm_pooling", "embedding_only")),
         toolhcl_query_proj_ckpt=str(toolhcl_query_proj_ckpt) if toolhcl_query_proj_ckpt else None,
+        encoder_max_length=encoder_max_length,
     )
     frozen_encoder_state = ckpt.get("frozen_encoder_state", {})
     if isinstance(frozen_encoder_state, dict):
@@ -234,6 +244,12 @@ def load_checkpoint_model(
             model.encoder.ln.load_state_dict(frozen_encoder_state["ln"], strict=True)
         if "query_proj" in frozen_encoder_state and hasattr(model.encoder, "query_proj"):
             model.encoder.query_proj.load_state_dict(frozen_encoder_state["query_proj"], strict=True)
-    model.load_state_dict(ckpt["model_state"], strict=False)
+    incompatible = model.load_state_dict(ckpt["model_state"], strict=False)
+    non_encoder_missing = [key for key in incompatible.missing_keys if not key.startswith("encoder.")]
+    if non_encoder_missing or incompatible.unexpected_keys:
+        raise ValueError(
+            f"Checkpoint state mismatch for {path}: missing={non_encoder_missing} "
+            f"unexpected={incompatible.unexpected_keys}"
+        )
     model.to(device)
     return model, config, ckpt

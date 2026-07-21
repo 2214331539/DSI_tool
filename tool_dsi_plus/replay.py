@@ -25,6 +25,30 @@ def _split_cap(total: int, retrieval_ratio: float, indexing_ratio: float) -> Tup
     return n_retrieval, total - n_retrieval
 
 
+def _sample_per_tool(
+    rows: List[Dict[str, Any]],
+    samples_per_tool: int,
+    seed: int,
+) -> List[Dict[str, Any]]:
+    """Deterministically retain equal retrieval coverage for every old tool."""
+    if samples_per_tool <= 0:
+        return []
+    grouped: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[int(row["target_tool_id"])].append(row)
+
+    sampled: List[Dict[str, Any]] = []
+    for offset, tool_id in enumerate(sorted(grouped)):
+        choices = grouped[tool_id]
+        rng = random.Random(seed + tool_id * 104729 + offset)
+        if len(choices) <= samples_per_tool:
+            selected = choices
+        else:
+            selected = [choices[i] for i in sorted(rng.sample(range(len(choices)), samples_per_tool))]
+        sampled.extend(dict(item) for item in selected)
+    return sampled
+
+
 def build_replay_pool(
     *,
     stage: str,
@@ -36,6 +60,9 @@ def build_replay_pool(
     max_replay_samples_per_task: int,
     replay_retrieval_ratio: float,
     replay_indexing_ratio: float,
+    replay_samples_per_tool: int = 0,
+    base_replay_samples_per_tool: int | None = None,
+    incremental_replay_samples_per_tool: int | None = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     stage = check_stage(stage)
     if stage == "base":
@@ -58,7 +85,24 @@ def build_replay_pool(
             else []
         )
 
-        if max_replay_samples_per_task > 0:
+        samples_per_tool = int(replay_samples_per_tool)
+        if old_stage == "base" and base_replay_samples_per_tool is not None:
+            samples_per_tool = int(base_replay_samples_per_tool)
+        elif old_stage != "base" and incremental_replay_samples_per_tool is not None:
+            samples_per_tool = int(incremental_replay_samples_per_tool)
+
+        if samples_per_tool > 0:
+            sampled_ret = _sample_per_tool(
+                retrieval,
+                samples_per_tool,
+                seed + stage_index(old_stage) * 7919,
+            )
+            sampled_idx = _sample_per_tool(
+                indexing,
+                samples_per_tool,
+                seed + stage_index(old_stage) * 8317,
+            ) if use_indexing_task else []
+        elif max_replay_samples_per_task > 0:
             n_ret, n_idx = _split_cap(max_replay_samples_per_task, replay_retrieval_ratio, replay_indexing_ratio)
             sampled_ret = sample_rows(retrieval, n_ret, seed + stage_index(old_stage) * 7919)
             sampled_idx = sample_rows(indexing, n_idx, seed + stage_index(old_stage) * 8317)
@@ -79,6 +123,8 @@ def build_replay_pool(
             "retrieval_kept": len(sampled_ret),
             "indexing_kept": len(sampled_idx),
             "total_kept": len(task_rows),
+            "unique_tools_kept": len({int(item["target_tool_id"]) for item in task_rows}),
+            "samples_per_tool_requested": samples_per_tool,
         }
 
     return rows, {
@@ -94,6 +140,10 @@ def mix_current_and_replay(
     replay_pool: List[Dict[str, Any]],
     replay_ratio: float,
     seed: int,
+    use_full_replay_pool: bool = False,
+    balance_replay_tasks: bool = False,
+    replay_retrieval_ratio: float = 0.5,
+    replay_indexing_ratio: float = 0.5,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     current = [dict(x, is_replay=False) for x in current_samples]
     if not replay_pool or replay_ratio <= 0:
@@ -106,11 +156,53 @@ def mix_current_and_replay(
             "effective_replay_ratio": 0.0,
             "sample_type_counts": dict(Counter(x.get("sample_type", "unknown") for x in mixed)),
             "task_counts": dict(Counter(x.get("task_id", "unknown") for x in mixed)),
+            "sampled_replay_by_task": {},
+            "replay_mix_strategy": "none",
+            "balance_replay_tasks": bool(balance_replay_tasks),
         }
 
     replay_ratio = min(max(float(replay_ratio), 0.0), 0.95)
     n_replay = int(round(len(current) * replay_ratio / max(1.0 - replay_ratio, 1e-12)))
-    sampled_replay = sample_rows(replay_pool, n_replay, seed, replace=True)
+    if use_full_replay_pool:
+        sampled_replay = [dict(item) for item in replay_pool]
+    elif balance_replay_tasks:
+        grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for item in replay_pool:
+            grouped[str(item.get("task_id", "unknown"))].append(item)
+        task_names = sorted(grouped, key=stage_index)
+        sampled_replay = []
+        for task_offset, task_name in enumerate(task_names):
+            task_count = n_replay // len(task_names) + int(task_offset < n_replay % len(task_names))
+            task_rows = grouped[task_name]
+            retrieval_rows = [x for x in task_rows if x.get("sample_type") == "retrieval"]
+            indexing_rows = [x for x in task_rows if x.get("sample_type") == "indexing"]
+            n_ret, n_idx = _split_cap(
+                task_count,
+                replay_retrieval_ratio,
+                replay_indexing_ratio,
+            )
+            if not retrieval_rows:
+                n_idx, n_ret = task_count, 0
+            elif not indexing_rows:
+                n_ret, n_idx = task_count, 0
+            sampled_replay.extend(
+                sample_rows(
+                    retrieval_rows,
+                    n_ret,
+                    seed + stage_index(task_name) * 1009 + 1,
+                    replace=True,
+                )
+            )
+            sampled_replay.extend(
+                sample_rows(
+                    indexing_rows,
+                    n_idx,
+                    seed + stage_index(task_name) * 1009 + 2,
+                    replace=True,
+                )
+            )
+    else:
+        sampled_replay = sample_rows(replay_pool, n_replay, seed, replace=True)
     for item in sampled_replay:
         item["is_replay"] = True
 
@@ -125,5 +217,26 @@ def mix_current_and_replay(
         "origin_counts": dict(counts_by_origin),
         "sample_type_counts": dict(Counter(x.get("sample_type", "unknown") for x in mixed)),
         "task_counts": dict(Counter(x.get("task_id", "unknown") for x in mixed)),
+        "sampled_replay_by_task": dict(
+            Counter(str(x.get("task_id", "unknown")) for x in sampled_replay)
+        ),
+        "sampled_replay_by_task_and_type": {
+            task_name: dict(
+                Counter(
+                    str(x.get("sample_type", "unknown"))
+                    for x in sampled_replay
+                    if str(x.get("task_id", "unknown")) == task_name
+                )
+            )
+            for task_name in sorted(
+                {str(x.get("task_id", "unknown")) for x in sampled_replay},
+                key=stage_index,
+            )
+        },
+        "replay_mix_strategy": (
+            "full_pool" if use_full_replay_pool
+            else "balanced_tasks" if balance_replay_tasks
+            else "ratio"
+        ),
+        "balance_replay_tasks": bool(balance_replay_tasks),
     }
-

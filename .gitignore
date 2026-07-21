@@ -12,15 +12,12 @@ venv/
 env/
 .env
 
-# ToolHCL data, local model weights, checkpoints, and experiment outputs.
+# ToolHCL data, local model weights, checkpoints, caches, and experiment outputs.
 data/
 ToolHCHL/models_hf/
 models_hf/
 models/
 checkpoints/
-tool_l2p_runs*/
-tool_dsi_plus_runs*/
-tool_dsi_plus_toolhcl_runs*/
 *.pt
 *.pth
 *.safetensors

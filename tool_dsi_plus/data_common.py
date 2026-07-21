@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
-from torch.utils.data import Dataset
 
 from .utils import STAGES, check_stage, default_mapping_path, ensure_parent, load_json, save_json, stage_index
 
@@ -412,23 +411,3 @@ def materialize_samples(
             rows = [rows[i] for i in sorted(rng.sample(range(len(rows)), max_samples_per_tool))]
         out.extend(rows)
     return out
-
-
-class ToolL2PDataset(Dataset):
-    def __init__(self, samples: List[Dict[str, Any]]):
-        self.samples = samples
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
-        return self.samples[idx]
-
-
-def collate_l2p_batch(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return {
-        "query_text": [item["query_text"] for item in batch],
-        "target_tool_id": torch.tensor([int(item["target_tool_id"]) for item in batch], dtype=torch.long),
-        "task_id": [item.get("task_id") for item in batch],
-        "target_tool_name": [item.get("target_tool_name") for item in batch],
-    }

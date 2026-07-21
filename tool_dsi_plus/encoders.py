@@ -1,13 +1,11 @@
 import os
+import json
 import sys
 from pathlib import Path
 from typing import Optional
 
 import torch
 import torch.nn as nn
-
-from tool_l2p.model import HashingTextEncoder, SentenceTransformerTextEncoder, resolve_toolhcl_embedder_path
-
 
 def _load_toolhcl_config_attr(attr: str) -> Optional[str]:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "ToolHCHL"))
@@ -48,26 +46,48 @@ class ToolHCLQueryEncoder(nn.Module):
         device: torch.device,
         router_dim: int = 384,
         query_proj_ckpt: Optional[str] = None,
+        max_length: int = 512,
     ):
         super().__init__()
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from safetensors import safe_open
+        from transformers import AutoConfig, AutoTokenizer
 
         self.model_name = model_name_or_path
         self.router_dim = int(router_dim)
+        self.max_length = int(max_length)
         dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, trust_remote_code=True)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.llm = AutoModelForCausalLM.from_pretrained(
-            model_name_or_path,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        ).to(device)
-        self.llm.eval()
-        for param in self.llm.parameters():
-            param.requires_grad = False
+        config = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=True)
+        hidden_dim = int(config.hidden_size)
+        index_path = os.path.join(model_name_or_path, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            with open(index_path, "r", encoding="utf-8") as handle:
+                weight_map = json.load(handle).get("weight_map", {})
+            embedding_key = next(
+                (key for key in ("model.embed_tokens.weight", "transformer.wte.weight") if key in weight_map),
+                None,
+            )
+            if embedding_key is None:
+                raise KeyError(f"Input embedding weight is missing from {index_path}")
+            tensor_path = os.path.join(model_name_or_path, weight_map[embedding_key])
+        else:
+            tensor_path = os.path.join(model_name_or_path, "model.safetensors")
+            embedding_key = "model.embed_tokens.weight"
+        if not os.path.isfile(tensor_path):
+            raise FileNotFoundError(f"Cannot find ToolHCL embedding checkpoint shard: {tensor_path}")
+        with safe_open(tensor_path, framework="pt", device="cpu") as handle:
+            if embedding_key not in handle.keys():
+                raise KeyError(f"{embedding_key} is missing from {tensor_path}")
+            embedding_weight = handle.get_tensor(embedding_key).to(device=device, dtype=dtype)
+        self.token_embedding = nn.Embedding.from_pretrained(embedding_weight, freeze=True)
+        self.embedding_source = f"{tensor_path}:{embedding_key}"
+        print(
+            f"[encoder] loaded ToolHCL input embeddings only shape={tuple(embedding_weight.shape)} "
+            f"source={self.embedding_source}"
+        )
 
-        hidden_dim = int(self.llm.config.hidden_size)
         self.ln = nn.LayerNorm(hidden_dim, dtype=dtype).to(device)
         self.query_proj = nn.Sequential(
             nn.Linear(hidden_dim, 1024, dtype=dtype),
@@ -97,14 +117,15 @@ class ToolHCLQueryEncoder(nn.Module):
 
     @torch.no_grad()
     def forward(self, texts: list[str], device: Optional[torch.device] = None) -> torch.Tensor:
-        device = device or next(self.llm.parameters()).device
+        device = device or self.token_embedding.weight.device
         inputs = self.tokenizer(
             texts,
             return_tensors="pt",
             padding=True,
             truncation=True,
+            max_length=self.max_length,
         ).to(device)
-        embeddings = self.llm.model.embed_tokens(inputs.input_ids)
+        embeddings = self.token_embedding(inputs.input_ids)
         embeddings = self.ln(embeddings)
         mask = inputs.attention_mask.unsqueeze(-1).expand(embeddings.size()).to(embeddings.dtype)
         pooled = (embeddings * mask).sum(dim=1) / torch.clamp(mask.sum(dim=1), min=1e-9)
@@ -120,12 +141,16 @@ def build_text_encoder(
     *,
     llm_pooling: str = "embedding_only",
     toolhcl_query_proj_ckpt: Optional[str] = None,
+    encoder_max_length: int = 512,
 ) -> nn.Module:
     backend = backend.lower()
     if backend == "toolhcl_llm":
         backend = "toolhcl"
-    if backend not in {"toolhcl", "toolhcl_st", "sentence_transformer", "hashing", "auto"}:
-        raise ValueError("encoder_backend must be one of toolhcl, toolhcl_st, sentence_transformer, hashing, auto")
+    if backend != "toolhcl":
+        raise ValueError(
+            "This reproducible V7 release supports only --encoder_backend toolhcl. "
+            "The published V7 protocol uses the ToolHCL representation exclusively."
+        )
 
     if backend == "toolhcl":
         model_path = resolve_toolhcl_llama_path(model_name)
@@ -134,6 +159,7 @@ def build_text_encoder(
             device=device,
             router_dim=384,
             query_proj_ckpt=toolhcl_query_proj_ckpt,
+            max_length=encoder_max_length,
         )
         if encoder.query_proj_source == "initialized":
             print(
@@ -142,19 +168,4 @@ def build_text_encoder(
             )
         return encoder
 
-    if backend == "toolhcl_st":
-        return SentenceTransformerTextEncoder(resolve_toolhcl_embedder_path(model_name), device=device)
-
-    if backend == "sentence_transformer":
-        return SentenceTransformerTextEncoder(model_name, device=device)
-
-    if backend == "auto":
-        try:
-            return SentenceTransformerTextEncoder(model_name, device=device)
-        except Exception as exc:
-            print(f"[encoder] SentenceTransformer unavailable ({exc}); using hashing debug encoder.")
-            return HashingTextEncoder(hidden_dim=hidden_dim)
-
-    print("[encoder] hashing backend is debug-only and must not be used for formal results.")
-    return HashingTextEncoder(hidden_dim=hidden_dim)
-
+    raise AssertionError("unreachable")

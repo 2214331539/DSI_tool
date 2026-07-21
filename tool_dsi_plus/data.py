@@ -8,15 +8,15 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import torch
 from torch.utils.data import Dataset
 
-from tool_l2p.data import (
+from .data_common import (
     create_or_load_sampled_split,
     load_raw_samples,
     load_split_and_mapping,
     load_stage_tool_keys,
     materialize_samples,
 )
-from tool_l2p.data import _tool_name_from_tool_record as l2p_tool_name_from_record
-from tool_l2p.data import canonical_tool_name
+from .data_common import _tool_name_from_tool_record as tool_name_from_record
+from .data_common import canonical_tool_name
 
 from .utils import STAGES, check_stage, current_task_tool_ids, stage_index
 
@@ -97,7 +97,7 @@ def load_or_create_split(
 
 
 def _default_mapping_for_existing_split(split_path: str, split: Dict[str, Any], seed: int) -> str:
-    from tool_l2p.utils import default_mapping_path
+    from .core_utils import default_mapping_path
 
     return default_mapping_path(split_path, int(split.get("seed", seed)))
 
@@ -113,9 +113,10 @@ def build_retrieval_samples(
 ) -> List[Dict[str, Any]]:
     raw = load_raw_samples(stage, split, data_root=data_root)
     task_ids = current_task_tool_ids(stage, mapping["task_to_tool_ids"])
+    stage_mapping = mapping.get("stage_tool_to_id", {}).get(stage, mapping["tool_to_id"])
     rows = materialize_samples(
         raw,
-        mapping["tool_to_id"],
+        stage_mapping,
         sampled_tool_ids=task_ids,
         max_samples_per_tool=max_samples_per_tool,
         seed=seed + stage_index(stage) * 4099 + (0 if split == "train" else 50000),
@@ -160,8 +161,8 @@ def _candidate_tool_paths(stage: str, data_root: str) -> List[Path]:
             root / "base" / "raw" / "train_tools_with_id.json",
         ]
     return [
-        root / stage / "raw" / f"{stage}_tools_with_id.json",
         root / stage / "clusters" / f"{stage}_tools_with_id.json",
+        root / stage / "raw" / f"{stage}_tools_with_id.json",
     ]
 
 
@@ -208,9 +209,15 @@ def _extract_text_segment(text: str, start: str, end_markers: Iterable[str]) -> 
 
 def _parse_raw_tool_text(text: str) -> Dict[str, str]:
     text = str(text).strip()
-    tool_name = _extract_text_segment(text, "Tool:", [".. Description:", ". Description:", ". API:", "\nAPI:"])
-    description = _extract_text_segment(text, "Description:", [". API:", "\nAPI:"])
-    api_name = _extract_text_segment(text, "API:", [". API Description:", "\nAPI Description:"])
+    tool_match = re.search(r"Tool:\s*(.*?)\.(?:\s*Description:|\s*API:)", text)
+    api_match = re.search(r"API:\s*(.*?)\.(?:\s*API Description:|$)", text)
+    tool_name = tool_match.group(1).strip().rstrip(".") if tool_match else ""
+    api_name = api_match.group(1).strip() if api_match else ""
+    description_start = text.find("Description:")
+    if description_start >= 0 and api_match:
+        description = text[description_start + len("Description:") : api_match.start()].strip(" .\n\t")
+    else:
+        description = _extract_text_segment(text, "Description:", [". API:", "\nAPI:"])
     api_description = _extract_text_segment(text, "API Description:", [])
     return {
         "tool_name": tool_name,
@@ -271,7 +278,7 @@ def load_tool_texts_by_key(stage: str, data_root: str = "data") -> Dict[str, str
             data = json.load(f)
         out: Dict[str, str] = {}
         for raw_key, record in _as_record_list_with_key(data):
-            tool_key = l2p_tool_name_from_record(record)
+            tool_key = tool_name_from_record(record)
             if not tool_key:
                 name = record.get("tool_name") or record.get("name")
                 api = record.get("api_name") or record.get("api")
@@ -287,6 +294,29 @@ def load_tool_texts_by_key(stage: str, data_root: str = "data") -> Dict[str, str
     return {}
 
 
+def load_tool_texts_by_id(stage: str, data_root: str = "data") -> Dict[int, str]:
+    """Load tool metadata without collapsing duplicate ToolHCL name/API pairs."""
+    stage = check_stage(stage)
+    for path in _candidate_tool_paths(stage, data_root):
+        if not path.exists():
+            continue
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        out: Dict[int, str] = {}
+        for raw_key, record in _as_record_list_with_key(data):
+            raw_id = record.get("tool_id", record.get("id", raw_key))
+            try:
+                tool_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            fallback = tool_name_from_record(record) or str(raw_key or tool_id)
+            out[tool_id] = _tool_text_from_record(record, str(fallback))
+        if out:
+            print(f"[tools] {stage}: loaded {len(out)} id-preserving tool_text entries from {path}")
+            return out
+    return {}
+
+
 def build_indexing_samples(
     *,
     stage: str,
@@ -297,12 +327,13 @@ def build_indexing_samples(
     id_to_tool = {int(k): str(v) for k, v in mapping["id_to_tool"].items()}
     task_ids = current_task_tool_ids(stage, mapping["task_to_tool_ids"])
     tool_texts = load_tool_texts_by_key(stage, data_root=data_root)
+    tool_texts_by_id = load_tool_texts_by_id(stage, data_root=data_root)
     samples: List[Dict[str, Any]] = []
     missing = 0
     for tool_id in task_ids:
         tool_id = int(tool_id)
         tool_key = id_to_tool.get(tool_id, f"id:{tool_id}")
-        text = tool_texts.get(tool_key)
+        text = tool_texts_by_id.get(tool_id) or tool_texts.get(tool_key)
         if not text:
             missing += 1
             text = "\n".join(
@@ -343,4 +374,3 @@ def sample_rows(
         return [dict(x) for x in rows]
     idxs = sorted(rng.sample(range(len(rows)), n))
     return [dict(rows[i]) for i in idxs]
-
