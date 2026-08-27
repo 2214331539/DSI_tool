@@ -1,4 +1,3 @@
-import math
 from typing import Dict, Iterable, List
 
 import torch
@@ -23,35 +22,36 @@ def ranking_metrics(
     device = logits.device
     candidate_tensor = torch.tensor(candidate_ids, dtype=torch.long, device=device)
     candidate_logits = logits.index_select(1, candidate_tensor)
-    order = torch.argsort(candidate_logits, dim=1, descending=True)
 
-    id_to_local = {tool_id: i for i, tool_id in enumerate(candidate_ids)}
-    max_k = min(max(ks), len(candidate_ids))
-
-    for row_idx, target in enumerate(targets.tolist()):
-        target = int(target)
-        if target not in id_to_local:
-            continue
-        out["valid_samples"] += 1
-        target_local = id_to_local[target]
-        ranked = order[row_idx]
-        matches = (ranked == target_local).nonzero(as_tuple=False)
-        if matches.numel() == 0:
-            continue
-        rank = int(matches[0].item()) + 1
-        out["mrr"] += 1.0 / rank
-        for k in ks:
-            k_eff = min(k, max_k)
-            if rank <= k_eff:
-                out[f"recall@{k}"] += 1.0
-                out[f"ndcg@{k}"] += 1.0 / math.log2(rank + 1)
-
-    valid = out["valid_samples"]
+    # There is exactly one relevant tool per query. Its rank can be computed
+    # directly without sorting every candidate, which is substantially cheaper
+    # for the 10K-20K tool candidate sets used by Transaction.
+    local_lookup = torch.full((logits.shape[1],), -1, dtype=torch.long, device=device)
+    local_lookup[candidate_tensor] = torch.arange(candidate_tensor.numel(), device=device)
+    targets = targets.to(device=device, dtype=torch.long)
+    in_range = (targets >= 0) & (targets < local_lookup.numel())
+    target_local = torch.full_like(targets, -1)
+    target_local[in_range] = local_lookup[targets[in_range]]
+    valid_mask = target_local >= 0
+    valid = int(valid_mask.sum().item())
+    out["valid_samples"] = valid
     if valid > 0:
+        valid_logits = candidate_logits[valid_mask]
+        valid_target_local = target_local[valid_mask]
+        target_scores = valid_logits.gather(1, valid_target_local.unsqueeze(1))
+        ranks = (valid_logits > target_scores).sum(dim=1) + 1
+        ranks_float = ranks.to(dtype=torch.float32)
+        out["mrr"] = float((1.0 / ranks_float).mean().item() * 100.0)
         for k in ks:
-            out[f"recall@{k}"] = out[f"recall@{k}"] / valid * 100.0
-            out[f"ndcg@{k}"] = out[f"ndcg@{k}"] / valid * 100.0
-        out["mrr"] = out["mrr"] / valid * 100.0
+            k_eff = min(k, len(candidate_ids))
+            hits = ranks <= k_eff
+            out[f"recall@{k}"] = float(hits.float().mean().item() * 100.0)
+            discounted = torch.where(
+                hits,
+                1.0 / torch.log2(ranks_float + 1.0),
+                torch.zeros_like(ranks_float),
+            )
+            out[f"ndcg@{k}"] = float(discounted.mean().item() * 100.0)
     return out
 
 
@@ -84,4 +84,3 @@ def format_metrics(metrics: Dict[str, float]) -> str:
     parts = [f"{k}={metrics.get(k, 0.0):.2f}" for k in keys]
     parts.append(f"valid={int(metrics.get('valid_samples', 0))}")
     return " ".join(parts)
-

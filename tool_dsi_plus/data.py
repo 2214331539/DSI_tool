@@ -141,8 +141,9 @@ def build_eval_retrieval_samples(
     data_root: str,
     max_eval_samples_per_tool: int,
     seed: int,
+    filter_train_overlap: bool = False,
 ) -> List[Dict[str, Any]]:
-    return build_retrieval_samples(
+    samples = build_retrieval_samples(
         stage=eval_task,
         split="eval",
         mapping=mapping,
@@ -150,6 +151,18 @@ def build_eval_retrieval_samples(
         max_samples_per_tool=max_eval_samples_per_tool,
         seed=seed + 50000 + stage_index(eval_task) * 1291,
     )
+    if not filter_train_overlap:
+        return samples
+    train_queries = {
+        str(item.get("query_text", ""))
+        for item in load_raw_samples(eval_task, "train", data_root=data_root)
+    }
+    filtered = [item for item in samples if str(item.get("input_text", "")) not in train_queries]
+    print(
+        f"[eval_filter] {eval_task}: removed_train_overlap={len(samples) - len(filtered)} "
+        f"remaining={len(filtered)}"
+    )
+    return filtered
 
 
 def _candidate_tool_paths(stage: str, data_root: str) -> List[Path]:
@@ -163,6 +176,8 @@ def _candidate_tool_paths(stage: str, data_root: str) -> List[Path]:
     return [
         root / stage / "clusters" / f"{stage}_tools_with_id.json",
         root / stage / "raw" / f"{stage}_tools_with_id.json",
+        root / stage / "clusters" / f"toolret_{stage}_tools_with_id.json",
+        root / stage / "raw" / f"toolret_{stage}_tools_with_id.json",
     ]
 
 

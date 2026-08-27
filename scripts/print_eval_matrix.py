@@ -7,18 +7,9 @@ import math
 from typing import Any, Dict, List
 
 
-ORDER = [
-    ("base.pt", "base"),
-    ("task1.pt", "base"),
-    ("task1.pt", "task1"),
-    ("task2.pt", "base"),
-    ("task2.pt", "task1"),
-    ("task2.pt", "task2"),
-    ("task3.pt", "base"),
-    ("task3.pt", "task1"),
-    ("task3.pt", "task2"),
-    ("task3.pt", "task3"),
-]
+def _stage_index(value: str) -> int:
+    value = value.removesuffix(".pt")
+    return 0 if value == "base" else int(value.removeprefix("task"))
 
 
 def _load_rows(path: str) -> List[Dict[str, Any]]:
@@ -48,9 +39,13 @@ def _load_rows(path: str) -> List[Dict[str, Any]]:
     else:
         raise ValueError(f"Cannot find eval matrix rows in {path}")
 
-    by_key = {(str(row.get("checkpoint")), str(row.get("eval_task"))): row for row in rows}
-    ordered = [by_key[key] for key in ORDER if key in by_key]
-    return ordered
+    return sorted(
+        rows,
+        key=lambda row: (
+            _stage_index(str(row.get("checkpoint", "base.pt"))),
+            _stage_index(str(row.get("eval_task", "base"))),
+        ),
+    )
 
 
 def _validate(rows: List[Dict[str, Any]]) -> None:

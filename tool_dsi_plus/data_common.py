@@ -119,8 +119,13 @@ def _extract_target(
 
 
 def _base_tool_lookup(data_root: str) -> Dict[str, str]:
-    path = Path(data_root) / "train" / "raw" / "train_tools_with_id.json"
-    if not path.exists():
+    candidates = [
+        Path(data_root) / "train" / "raw" / "train_tools_with_id.json",
+        Path(data_root) / "base" / "raw" / "train_tools_with_id.json",
+        Path(data_root) / "base" / "raw" / "base_tools_with_id.json",
+    ]
+    path = next((candidate for candidate in candidates if candidate.exists()), None)
+    if path is None:
         return {}
     data = load_json(path)
     lookup: Dict[str, str] = {}
@@ -163,6 +168,8 @@ def load_stage_tool_keys(stage: str, data_root: str = "data") -> List[str]:
         candidates = [
             root / stage / "raw" / f"{stage}_tools_with_id.json",
             root / stage / "clusters" / f"{stage}_tools_with_id.json",
+            root / stage / "raw" / f"toolret_{stage}_tools_with_id.json",
+            root / stage / "clusters" / f"toolret_{stage}_tools_with_id.json",
         ]
 
     for path in candidates:
@@ -354,10 +361,7 @@ def create_or_load_sampled_split(
 
     split = {
         "seed": seed,
-        "base": task_to_tool_ids["base"],
-        "task1": task_to_tool_ids["task1"],
-        "task2": task_to_tool_ids["task2"],
-        "task3": task_to_tool_ids["task3"],
+        **task_to_tool_ids,
         "tool_keys": split_tool_keys,
         "params": {
             "max_base_tools": max_base_tools,
@@ -387,12 +391,22 @@ def materialize_samples(
     seed: int,
 ) -> List[Dict[str, Any]]:
     sampled_ids = {int(x) for x in sampled_tool_ids}
+    prefer_source_id = os.environ.get("DSI_PREFER_SOURCE_TOOL_ID", "0") == "1"
     grouped: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for sample in raw_samples:
         tool_key = str(sample["target_tool_key"])
-        if tool_key not in tool_to_id:
-            continue
-        tool_id = int(tool_to_id[tool_key])
+        tool_id: Optional[int] = None
+        if prefer_source_id:
+            try:
+                source_id = int(sample.get("source_target_id"))
+            except (TypeError, ValueError):
+                source_id = -1
+            if source_id in sampled_ids:
+                tool_id = source_id
+        if tool_id is None:
+            if tool_key not in tool_to_id:
+                continue
+            tool_id = int(tool_to_id[tool_key])
         if tool_id not in sampled_ids:
             continue
         converted = {

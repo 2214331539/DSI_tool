@@ -8,7 +8,10 @@ import numpy as np
 import torch
 
 
-STAGES = ["base", "task1", "task2", "task3"]
+NUM_INCREMENTAL_TASKS = int(os.environ.get("DSI_NUM_INCREMENTAL_TASKS", "3"))
+if NUM_INCREMENTAL_TASKS < 1:
+    raise ValueError("DSI_NUM_INCREMENTAL_TASKS must be positive.")
+STAGES = ["base"] + [f"task{index}" for index in range(1, NUM_INCREMENTAL_TASKS + 1)]
 
 
 def check_stage(stage: str) -> str:
@@ -103,4 +106,3 @@ def resolve_device(device_arg: str) -> torch.device:
 def print_json(title: str, payload: Dict[str, Any]) -> None:
     print(title)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-

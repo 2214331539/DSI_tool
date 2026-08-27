@@ -37,11 +37,17 @@ def _parse_text_record(text: str) -> Tuple[str, str]:
 def _metadata_path(stage: str, data_root: str) -> Path:
     root = Path(data_root)
     candidates = (
-        [root / "train" / "raw" / "train_tools_with_id.json"]
+        [
+            root / "train" / "raw" / "train_tools_with_id.json",
+            root / "base" / "raw" / "train_tools_with_id.json",
+            root / "base" / "raw" / "base_tools_with_id.json",
+        ]
         if stage == "base"
         else [
             root / stage / "clusters" / f"{stage}_tools_with_id.json",
             root / stage / "raw" / f"{stage}_tools_with_id.json",
+            root / stage / "clusters" / f"toolret_{stage}_tools_with_id.json",
+            root / stage / "raw" / f"toolret_{stage}_tools_with_id.json",
         ]
     )
     for path in candidates:
@@ -53,14 +59,19 @@ def _metadata_path(stage: str, data_root: str) -> Path:
 def _alias_metadata_paths(stage: str, data_root: str) -> Iterable[Path]:
     root = Path(data_root)
     if stage == "base":
-        path = root / "train" / "raw" / "train_tools_with_id.json"
-        if path.exists():
-            yield path
+        for path in (
+            root / "train" / "raw" / "train_tools_with_id.json",
+            root / "base" / "raw" / "train_tools_with_id.json",
+            root / "base" / "raw" / "base_tools_with_id.json",
+        ):
+            if path.exists():
+                yield path
         return
     for source in ("clusters", "raw"):
-        path = root / stage / source / f"{stage}_tools_with_id.json"
-        if path.exists():
-            yield path
+        for filename in (f"{stage}_tools_with_id.json", f"toolret_{stage}_tools_with_id.json"):
+            path = root / stage / source / filename
+            if path.exists():
+                yield path
 
 
 def _add_aliases_from_path(path: Path, normalized_to_id: Dict[str, int]) -> None:

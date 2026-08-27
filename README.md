@@ -1,33 +1,46 @@
-# DSI++-Tool V7
+# DSI++-Tool V9 for ToolRet
 
-This branch contains one reproducible baseline only: **DSI++-Tool V7 Linear
-Resampled Balanced alpha=3**. It adapts DSI++ to continual tool retrieval with:
+This branch contains one reproducible experiment only: **DSI++-Tool V9
+Normalized Canonical-QProj Replay-5 Alpha-2** on the five-stage ToolRet
+Transaction benchmark.
 
-- ToolHCL's frozen embedding-only Llama query representation and frozen
-  `query_proj` (384 dimensions);
-- a trainable linear parametric tool index over all 13,035 tools;
-- query-to-tool retrieval and current-stage tool-text-to-tool indexing;
-- SAM over the linear classifier;
-- one real retrieval and one indexing memory item per old tool;
-- a 25% replay mixture, divided equally between old tasks and resampled every
-  epoch;
-- replay examples weighted by `alpha_replay=3` in visible-tools cross entropy;
-- 30 fixed epochs for each of base, task1, task2, and task3.
+The protocol trains `base -> task1 -> task2 -> task3 -> task4` with:
 
-No dataset, ToolHCL model, ToolHCL checkpoint, embedding cache, or DSI
+- the frozen Llama-3-8B input-embedding representation used by ToolHCL;
+- ToolHCL's canonical frozen 384-dimensional `query_proj`;
+- parameter-free LayerNorm on projected features;
+- a trainable linear parametric index over all 23,639 ToolRet tools;
+- SAM optimization over the classifier;
+- current-stage retrieval and indexing objectives;
+- up to five real retrieval examples and one indexing example per old tool;
+- the complete replay pool, weighted by `alpha_replay=2`;
+- exact train-query overlap removed from evaluation;
+- 10--20 epochs per stage, with loss-based stopping after epoch 10.
+
+No dataset, model, ToolHCL checkpoint, embedding cache, or trained DSI++
 checkpoint is stored in Git.
 
 ## Required layout
 
-By default the runner expects this repository beside the ToolHCL resources:
+The defaults expect this repository beside the ToolHCL model resources:
 
 ```text
 ToolHCL/
-|-- data/
 |-- ToolHCHL/
 |   |-- models_hf/Meta-Llama-3-8B/
-|   `-- checkpoints/base/ih_prompt_dsi_cls_epoch_0_20260601_012357.pt
+|   `-- checkpoints/base/ih_prompt_dsi_cls_epoch_4_20260521_223848.pt
 `-- dsi_tool_publish/
+```
+
+The ToolRet Transaction dataset defaults to:
+
+```text
+/data/ptf/Toolret/Transaction/
+|-- base/raw/{retrieval_train.json,retrieval_eval.json,train_tools_with_id.json}
+|-- task1/raw/{retrieval_train.json,retrieval_eval.json,toolret_task1_tools_with_id.json}
+|-- task2/raw/{retrieval_train.json,retrieval_eval.json,toolret_task2_tools_with_id.json}
+|-- task3/raw/{retrieval_train.json,retrieval_eval.json,toolret_task3_tools_with_id.json}
+`-- task4/raw/{retrieval_train.json,retrieval_eval.json,toolret_task4_tools_with_id.json}
 ```
 
 Override `DATA_ROOT`, `ENCODER_MODEL`, and `TOOLHCL_QUERY_PROJ_CKPT` when the
@@ -35,43 +48,26 @@ layout differs. Python dependencies are listed in `requirements.txt`.
 
 ## Reproduce
 
-The runner selects an idle GPU and starts in tmux:
+The runner selects an idle GPU and launches the complete train/eval pipeline in
+tmux:
 
 ```bash
-bash scripts/run_dsi_plus_v7.sh
-tmux attach -t dsi_plus_v7
+bash scripts/run_dsi_plus_transaction.sh
+tmux attach -t dsi_plus_transaction
 ```
 
 Foreground execution:
 
 ```bash
-RUN_FOREGROUND=1 GPU=0 bash scripts/run_dsi_plus_v7.sh --foreground
+RUN_FOREGROUND=1 GPU=0 \
+DATA_ROOT=/data/ptf/Toolret/Transaction \
+RUN_ROOT=/data/ptf/dsi/runs \
+bash scripts/run_dsi_plus_transaction.sh --foreground
 ```
 
-The default output root is `/data/ptf/dsi/runs/`. Every invocation creates a
-timestamped directory containing `checkpoints/`, `config/`, `logs/`, and
-`metrics/`. The script trains `base -> task1 -> task2 -> task3`, verifies each
-classifier shape, runs the full triangular evaluation matrix, and prints it.
+Every invocation creates an isolated run directory with `checkpoints/`,
+`config/`, `logs/`, and `metrics/`. The runner builds stable global tool IDs,
+trains all five stages, verifies every checkpoint, evaluates the full lower
+triangular matrix, and writes `metrics/eval_matrix.{csv,json}`.
 
-To initialize from the archived base used by the published V7 run:
-
-```bash
-BASE_CHECKPOINT_SOURCE=/data/ptf/dsi/runs/v7_linear_resampled_balanced_alpha3_30ep/checkpoints/base.pt \
-  RUN_FOREGROUND=1 bash scripts/run_dsi_plus_v7.sh --foreground
-```
-
-Without that variable, base is trained from scratch with the same protocol and
-seed. Test data is never used for checkpoint selection; the official checkpoint
-is the final epoch.
-
-## Published result
-
-The exact triangular matrix is committed at
-`results/v7_linear_resampled_balanced_alpha3_30ep/eval_matrix.csv`. The retained
-local run is managed outside Git under:
-
-```text
-/data/ptf/dsi/runs/v7_linear_resampled_balanced_alpha3_30ep
-```
-
-Implementation details and CLI examples are in `tool_dsi_plus/README.md`.
+Implementation details are in `tool_dsi_plus/README.md`.

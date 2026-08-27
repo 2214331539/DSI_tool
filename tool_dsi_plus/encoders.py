@@ -1,11 +1,38 @@
 import os
 import json
 import sys
+import hashlib
 from pathlib import Path
 from typing import Optional
 
 import torch
 import torch.nn as nn
+
+
+def _path_fingerprint(path: str) -> str:
+    try:
+        resolved = Path(path).expanduser().resolve()
+        stat = resolved.stat()
+        value = f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}"
+    except OSError:
+        value = str(path)
+    return hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def encoder_cache_signature(encoder: nn.Module) -> str:
+    """Identify every frozen encoder input that can change cached embeddings."""
+    query_proj_source = str(getattr(encoder, "query_proj_source", "none"))
+    payload = {
+        "backend": str(getattr(encoder, "backend", type(encoder).__name__)),
+        "model_name": str(getattr(encoder, "model_name", "unknown")),
+        "embedding_source": str(getattr(encoder, "embedding_source", "unknown")),
+        "query_proj_source": query_proj_source,
+        "query_proj_fingerprint": _path_fingerprint(query_proj_source),
+        "max_length": int(getattr(encoder, "max_length", 0)),
+        "hidden_dim": int(getattr(encoder, "hidden_dim", 0)),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def _load_toolhcl_config_attr(attr: str) -> Optional[str]:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "ToolHCHL"))
@@ -148,8 +175,8 @@ def build_text_encoder(
         backend = "toolhcl"
     if backend != "toolhcl":
         raise ValueError(
-            "This reproducible V7 release supports only --encoder_backend toolhcl. "
-            "The published V7 protocol uses the ToolHCL representation exclusively."
+            "This reproducible V9 release supports only --encoder_backend toolhcl. "
+            "The published ToolRet protocol uses the ToolHCL representation exclusively."
         )
 
     if backend == "toolhcl":

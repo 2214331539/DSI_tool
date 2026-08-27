@@ -14,15 +14,27 @@ class DSIPlusToolModel(nn.Module):
     and a parameterized classifier stores tool ids as output rows.
     """
 
-    def __init__(self, encoder: nn.Module, hidden_dim: int, num_tools: int):
+    def __init__(
+        self,
+        encoder: nn.Module,
+        hidden_dim: int,
+        num_tools: int,
+        normalize_embeddings: bool = False,
+    ):
         super().__init__()
         self.encoder = encoder
         self.hidden_dim = int(hidden_dim)
         self.num_tools = int(num_tools)
+        self.normalize_embeddings = bool(normalize_embeddings)
         self.classifier = nn.Linear(self.hidden_dim, self.num_tools)
 
         for param in self.encoder.parameters():
             param.requires_grad = False
+
+    def classify_embeddings(self, embedding: torch.Tensor) -> torch.Tensor:
+        if self.normalize_embeddings:
+            embedding = F.layer_norm(embedding, (self.hidden_dim,))
+        return self.classifier(embedding)
 
     def forward(self, input_text: List[str]) -> Dict[str, torch.Tensor]:
         device = self.classifier.weight.device
@@ -30,7 +42,7 @@ class DSIPlusToolModel(nn.Module):
         with torch.no_grad():
             embedding = self.encoder(input_text, device=device)
         embedding = embedding.to(device=device, dtype=self.classifier.weight.dtype)
-        logits = self.classifier(embedding)
+        logits = self.classify_embeddings(embedding)
         return {
             "logits": logits,
             "embedding": embedding,
@@ -53,6 +65,7 @@ def build_model(
     llm_pooling: str = "embedding_only",
     toolhcl_query_proj_ckpt: Optional[str] = None,
     encoder_max_length: int = 512,
+    normalize_embeddings: bool = False,
 ) -> DSIPlusToolModel:
     encoder = build_text_encoder(
         encoder_backend,
@@ -64,7 +77,12 @@ def build_model(
         encoder_max_length=encoder_max_length,
     )
     actual_dim = int(getattr(encoder, "hidden_dim", hidden_dim))
-    model = DSIPlusToolModel(encoder=encoder, hidden_dim=actual_dim, num_tools=num_tools)
+    model = DSIPlusToolModel(
+        encoder=encoder,
+        hidden_dim=actual_dim,
+        num_tools=num_tools,
+        normalize_embeddings=normalize_embeddings,
+    )
     return model.to(device)
 
 
@@ -177,6 +195,7 @@ def checkpoint_config(
         "toolhcl_query_proj_ckpt": toolhcl_query_proj_ckpt,
         "encoder_hidden_dim": model.hidden_dim,
         "encoder_max_length": int(encoder_max_length),
+        "normalize_embeddings": bool(model.normalize_embeddings),
     }
 
 
@@ -230,13 +249,14 @@ def load_checkpoint_model(
     encoder_max_length = int(encoder_max_length_override or config.get("encoder_max_length", 512))
     model = build_model(
         encoder_backend=backend,
-        encoder_model=str(config.get("encoder_model", "all-MiniLM-L6-v2")),
+        encoder_model=str(config.get("encoder_model", "auto")),
         hidden_dim=int(config["hidden_dim"]),
         num_tools=int(config["num_tools"]),
         device=device,
         llm_pooling=str(config.get("llm_pooling", "embedding_only")),
         toolhcl_query_proj_ckpt=str(toolhcl_query_proj_ckpt) if toolhcl_query_proj_ckpt else None,
         encoder_max_length=encoder_max_length,
+        normalize_embeddings=bool(config.get("normalize_embeddings", False)),
     )
     frozen_encoder_state = ckpt.get("frozen_encoder_state", {})
     if isinstance(frozen_encoder_state, dict):

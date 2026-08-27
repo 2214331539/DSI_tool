@@ -18,6 +18,7 @@ from .data import (
     load_split_and_mapping,
 )
 from .metrics import format_metrics, merge_metric_batches, ranking_metrics
+from .encoders import encoder_cache_signature
 from .model import DSIPlusToolModel, load_checkpoint_model
 from .utils import (
     STAGES,
@@ -96,14 +97,17 @@ def _load_or_build_eval_embeddings(
     name: str,
 ) -> torch.Tensor:
     fingerprint = _sample_fingerprint(samples)
+    encoder_signature = encoder_cache_signature(model.encoder)
     if cache_path and os.path.isfile(cache_path):
         payload = torch.load(cache_path, map_location="cpu", weights_only=False, mmap=True)
         embeddings = payload.get("embeddings") if isinstance(payload, dict) else payload
         cached_fingerprint = payload.get("sample_fingerprint") if isinstance(payload, dict) else None
+        cached_encoder_signature = payload.get("encoder_signature") if isinstance(payload, dict) else None
         if (
             torch.is_tensor(embeddings)
             and int(embeddings.shape[0]) == len(samples)
             and cached_fingerprint == fingerprint
+            and cached_encoder_signature == encoder_signature
         ):
             print(f"[eval_cache] loaded {name} {tuple(embeddings.shape)} from {cache_path}")
             return embeddings.float()
@@ -122,6 +126,7 @@ def _load_or_build_eval_embeddings(
                 "num_samples": len(samples),
                 "hidden_dim": int(embeddings.shape[1]) if embeddings.ndim == 2 else 0,
                 "sample_fingerprint": fingerprint,
+                "encoder_signature": encoder_signature,
             },
             cache_path,
         )
@@ -148,7 +153,7 @@ def _evaluate_embeddings(
             dtype=model.classifier.weight.dtype,
             non_blocking=True,
         )
-        logits = model.classifier(batch_embeddings)
+        logits = model.classify_embeddings(batch_embeddings)
         metric_batches.append(
             ranking_metrics(logits, targets[start:end].to(device), candidate_ids, ks=(1, 3, 5))
         )
@@ -182,6 +187,7 @@ def run_retrieval_evaluation(
     seed: int,
     batch_size: int,
     device: torch.device,
+    filter_train_overlap: bool = False,
 ) -> Dict[str, float]:
     samples = build_eval_retrieval_samples(
         eval_task=eval_task,
@@ -189,6 +195,7 @@ def run_retrieval_evaluation(
         data_root=data_root,
         max_eval_samples_per_tool=max_eval_samples_per_tool,
         seed=seed,
+        filter_train_overlap=filter_train_overlap,
     )
     candidates = candidate_ids_for_mode(
         mode=mode,
@@ -317,6 +324,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--encoder_max_length", type=int, default=512)
     parser.add_argument("--embedding_cache_dir", default=None)
+    parser.add_argument(
+        "--filter_eval_train_overlap",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Remove eval queries that occur verbatim in the same stage's training split.",
+    )
     return parser.parse_args()
 
 
@@ -397,18 +410,12 @@ def _eval_matrix_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "eval_seconds": float(row.get("eval_seconds", 0.0)),
             }
         )
-    order = {
-        ("base.pt", "base"): 0,
-        ("task1.pt", "base"): 1,
-        ("task1.pt", "task1"): 2,
-        ("task2.pt", "base"): 3,
-        ("task2.pt", "task1"): 4,
-        ("task2.pt", "task2"): 5,
-        ("task3.pt", "base"): 6,
-        ("task3.pt", "task1"): 7,
-        ("task3.pt", "task2"): 8,
-        ("task3.pt", "task3"): 9,
-    }
+    ordered_pairs = [
+        (f"{checkpoint_stage}.pt", eval_task)
+        for checkpoint_index, checkpoint_stage in enumerate(STAGES)
+        for eval_task in STAGES[: checkpoint_index + 1]
+    ]
+    order = {pair: index for index, pair in enumerate(ordered_pairs)}
     return sorted(out, key=lambda item: order.get((str(item["checkpoint"]), str(item["eval_task"])), 999))
 
 
@@ -520,10 +527,11 @@ def _build_forgetting_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for row in rows:
         by_task.setdefault(str(row.get("eval_task")), []).append(row)
 
+    final_stage = STAGES[-1]
     final_rows = {
         str(row.get("eval_task")): row
         for row in rows
-        if str(row.get("checkpoint_stage")) == "task3"
+        if str(row.get("checkpoint_stage")) == final_stage
     }
     out: List[Dict[str, Any]] = []
     for task, task_rows in sorted(by_task.items(), key=lambda item: STAGES.index(item[0]) if item[0] in STAGES else 999):
@@ -621,6 +629,7 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
                     data_root=args.data_root,
                     max_eval_samples_per_tool=args.max_eval_samples_per_tool,
                     seed=args.seed,
+                    filter_train_overlap=args.filter_eval_train_overlap,
                 )
                 retrieval_embeddings = _load_or_build_eval_embeddings(
                     model=model,
@@ -659,6 +668,7 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
                     seed=args.seed,
                     batch_size=args.batch_size,
                     device=device,
+                    filter_train_overlap=args.filter_eval_train_overlap,
                 )
             metrics["eval_seconds"] = time.perf_counter() - start
             row = _metric_row(checkpoint_stage, eval_task, metrics)
@@ -725,6 +735,7 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
                 data_root=args.data_root,
                 max_eval_samples_per_tool=args.max_eval_samples_per_tool,
                 seed=args.seed,
+                filter_train_overlap=args.filter_eval_train_overlap,
             )
             local_embeddings = _load_or_build_eval_embeddings(
                 model=model,
@@ -763,6 +774,7 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
                 seed=args.seed,
                 batch_size=args.batch_size,
                 device=device,
+                filter_train_overlap=args.filter_eval_train_overlap,
             )
         local_metrics["eval_seconds"] = time.perf_counter() - start
         current_task_local_eval.append(_metric_row(checkpoint_stage, checkpoint_stage, local_metrics))
@@ -771,10 +783,11 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    final_task3_global_eval = [
+    final_stage = STAGES[-1]
+    final_stage_global_eval = [
         {key: value for key, value in row.items() if key != "checkpoint_stage"}
         for row in all_seen_global_eval_by_checkpoint
-        if row.get("checkpoint_stage") == "task3"
+        if row.get("checkpoint_stage") == final_stage
     ]
     forgetting_metrics = _build_forgetting_rows(all_seen_global_eval_by_checkpoint)
 
@@ -782,7 +795,7 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
     output = {
         "current_task_global_eval": current_task_global_eval,
         "all_seen_global_eval_by_checkpoint": all_seen_global_eval_by_checkpoint,
-        "final_task3_global_eval": final_task3_global_eval,
+        f"final_{final_stage}_global_eval": final_stage_global_eval,
         "current_task_local_eval": current_task_local_eval,
         "indexing_accuracy_by_checkpoint": indexing_accuracy_by_checkpoint,
         "classifier_norm_by_checkpoint": classifier_norm_by_checkpoint,
@@ -807,8 +820,8 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
     _print_table("current_task_global_eval", current_task_global_eval, metric_columns)
     _print_table("all_seen_global_eval_by_checkpoint", all_seen_global_eval_by_checkpoint, metric_columns)
     _print_table(
-        "final_task3_global_eval",
-        final_task3_global_eval,
+        f"final_{final_stage}_global_eval",
+        final_stage_global_eval,
         [col for col in metric_columns if col != "checkpoint_stage"],
     )
     _print_table("current_task_local_eval", current_task_local_eval, metric_columns)
@@ -848,8 +861,8 @@ def _run_eval_all(args: argparse.Namespace) -> Dict[str, Any]:
             _metric_csv_fields(),
         )
         _write_rows_csv(
-            os.path.join(output_dir, "final_task3_global_eval.csv"),
-            final_task3_global_eval,
+            os.path.join(output_dir, f"final_{final_stage}_global_eval.csv"),
+            final_stage_global_eval,
             [field for field in _metric_csv_fields() if field != "checkpoint_stage"],
         )
         _write_rows_csv(
@@ -953,6 +966,7 @@ def main() -> None:
             seed=args.seed,
             batch_size=args.batch_size,
             device=device,
+            filter_train_overlap=args.filter_eval_train_overlap,
         )
 
     print(

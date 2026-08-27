@@ -20,6 +20,7 @@ from .data import (
     load_or_create_split,
 )
 from .eval import candidate_ids_for_mode, run_indexing_evaluation, run_retrieval_evaluation, topk_task_distribution
+from .encoders import encoder_cache_signature
 from .metrics import format_metrics, merge_metric_batches, ranking_metrics
 from .model import (
     DSIPlusToolModel,
@@ -86,6 +87,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--llm_pooling", default="embedding_only", choices=["embedding_only", "transformer_layer"])
     parser.add_argument("--hidden_dim", type=int, default=384)
     parser.add_argument("--encoder_max_length", type=int, default=512)
+    parser.add_argument(
+        "--normalize_embeddings",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Apply parameter-free LayerNorm to frozen 384-d embeddings before the classifier.",
+    )
+    parser.add_argument(
+        "--filter_eval_train_overlap",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Remove eval queries that occur verbatim in the same stage's training split.",
+    )
 
     parser.add_argument("--use_indexing_task", action="store_true")
     parser.add_argument("--replay", dest="replay", action="store_true", default=None)
@@ -110,7 +123,7 @@ def parse_args() -> argparse.Namespace:
         "--incremental_replay_samples_per_tool",
         type=int,
         default=None,
-        help="Optional override for replay samples per old task1/task2/task3 tool.",
+        help="Optional override for replay samples per old incremental-task tool.",
     )
     parser.add_argument(
         "--use_full_replay_pool",
@@ -373,6 +386,7 @@ def _build_or_load_model(
             llm_pooling=args.llm_pooling,
             toolhcl_query_proj_ckpt=args.toolhcl_query_proj_ckpt,
             encoder_max_length=args.encoder_max_length,
+            normalize_embeddings=args.normalize_embeddings,
         )
 
     for name, param in model.named_parameters():
@@ -511,20 +525,24 @@ def _precompute_embeddings(
     name: str,
 ) -> torch.Tensor:
     sample_fingerprint = _sample_fingerprint(samples)
+    encoder_signature = encoder_cache_signature(model.encoder)
     if cache_path and os.path.exists(cache_path):
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
         embeddings = payload["embeddings"] if isinstance(payload, dict) else payload
         cached_fingerprint = payload.get("sample_fingerprint") if isinstance(payload, dict) else None
+        cached_encoder_signature = payload.get("encoder_signature") if isinstance(payload, dict) else None
         if (
             int(embeddings.shape[0]) == len(samples)
             and int(embeddings.shape[1]) == model.hidden_dim
             and cached_fingerprint == sample_fingerprint
+            and cached_encoder_signature == encoder_signature
         ):
             print(f"[cache] loaded {name} embeddings {tuple(embeddings.shape)} from {cache_path}")
             return embeddings.float().cpu()
         print(
             f"[cache] ignoring stale {name} cache at {cache_path}: "
-            f"shape={tuple(embeddings.shape)} fingerprint_match={cached_fingerprint == sample_fingerprint}"
+            f"shape={tuple(embeddings.shape)} fingerprint_match={cached_fingerprint == sample_fingerprint} "
+            f"encoder_match={cached_encoder_signature == encoder_signature}"
         )
 
     model.eval()
@@ -550,6 +568,7 @@ def _precompute_embeddings(
                 "num_samples": total,
                 "hidden_dim": model.hidden_dim,
                 "sample_fingerprint": sample_fingerprint,
+                "encoder_signature": encoder_signature,
             },
             cache_path,
         )
@@ -573,7 +592,7 @@ def _evaluate_cached_embeddings(
     for start in range(0, len(samples), batch_size):
         end = min(start + batch_size, len(samples))
         emb = embeddings[start:end].to(device=device, dtype=model.classifier.weight.dtype, non_blocking=True)
-        logits = model.classifier(emb)
+        logits = model.classify_embeddings(emb)
         metrics = ranking_metrics(logits, targets[start:end].to(device), candidate_ids, ks=(1, 3, 5))
         metric_batches.append(metrics)
     out = merge_metric_batches(metric_batches)
@@ -602,7 +621,7 @@ def _loss_for_batch(
     if "embedding" in batch:
         embedding = batch["embedding"].to(device=device, dtype=model.classifier.weight.dtype, non_blocking=True)
         outputs = {
-            "logits": model.classifier(embedding),
+            "logits": model.classify_embeddings(embedding),
             "embedding": embedding,
             "query_embedding": embedding,
         }
@@ -760,6 +779,7 @@ def _post_train_retrieval_eval(
                         data_root=args.data_root,
                         max_eval_samples_per_tool=args.max_eval_samples_per_tool,
                         seed=args.seed,
+                        filter_train_overlap=args.filter_eval_train_overlap,
                     )
                     cached_embeddings[eval_task] = _precompute_embeddings(
                         model=model,
@@ -795,6 +815,7 @@ def _post_train_retrieval_eval(
                     seed=args.seed,
                     batch_size=args.batch_size,
                     device=device,
+                    filter_train_overlap=args.filter_eval_train_overlap,
                 )
             metrics["eval_seconds"] = time.perf_counter() - start
             eval_results[key] = metrics
@@ -883,6 +904,7 @@ def _topk_distribution_diagnostic(
                 data_root=args.data_root,
                 max_eval_samples_per_tool=args.max_eval_samples_per_tool,
                 seed=args.seed + stage_index(eval_task) * 1777,
+                filter_train_overlap=args.filter_eval_train_overlap,
             )
         )
     return topk_task_distribution(
@@ -918,6 +940,8 @@ def _args_config(args: argparse.Namespace) -> Dict[str, Any]:
         "llm_pooling",
         "hidden_dim",
         "encoder_max_length",
+        "normalize_embeddings",
+        "filter_eval_train_overlap",
         "use_indexing_task",
         "replay",
         "replay_ratio",
@@ -1024,14 +1048,15 @@ def _build_summary_tables(metrics_payload: Dict[str, Any]) -> Dict[str, Any]:
         classifier_norm_by_checkpoint[stage] = diagnostics.get("classifier_norm", {})
         topk_task_distribution[stage] = diagnostics.get("topk_task_distribution", {})
 
-    final_task3_global_eval = [
+    final_stage = STAGES[-1]
+    final_stage_global_eval = [
         {
             key: value
             for key, value in row.items()
             if key != "checkpoint_stage"
         }
         for row in all_seen_global_eval_by_checkpoint
-        if row.get("checkpoint_stage") == "task3"
+        if row.get("checkpoint_stage") == final_stage
     ]
 
     forgetting_metrics: Dict[str, Any] = {}
@@ -1039,7 +1064,7 @@ def _build_summary_tables(metrics_payload: Dict[str, Any]) -> Dict[str, Any]:
     task_final: Dict[str, Dict[str, Any]] = {}
     for row in current_task_global_eval:
         task_best[str(row["eval_task"])] = row
-    for row in final_task3_global_eval:
+    for row in final_stage_global_eval:
         task_final[str(row["eval_task"])] = row
     for task, learned in task_best.items():
         final = task_final.get(task)
@@ -1054,7 +1079,7 @@ def _build_summary_tables(metrics_payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "current_task_global_eval": current_task_global_eval,
         "all_seen_global_eval_by_checkpoint": all_seen_global_eval_by_checkpoint,
-        "final_task3_global_eval": final_task3_global_eval,
+        f"final_{final_stage}_global_eval": final_stage_global_eval,
         "current_task_local_eval": current_task_local_eval,
         "indexing_accuracy_by_checkpoint": indexing_accuracy_by_checkpoint,
         "classifier_norm_by_checkpoint": classifier_norm_by_checkpoint,
@@ -1494,6 +1519,7 @@ def main() -> None:
                 data_root=args.data_root,
                 max_eval_samples_per_tool=args.max_eval_samples_per_tool,
                 seed=args.seed,
+                filter_train_overlap=args.filter_eval_train_overlap,
             )
             current_eval_embeddings = _precompute_embeddings(
                 model=model,
@@ -1639,6 +1665,7 @@ def main() -> None:
                     seed=args.seed,
                     batch_size=args.batch_size,
                     device=device,
+                    filter_train_overlap=args.filter_eval_train_overlap,
                 )
             current_eval_seconds = time.perf_counter() - eval_start
             current_r5 = float(current_eval.get("recall@5", 0.0))
